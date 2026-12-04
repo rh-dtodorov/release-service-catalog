@@ -44,6 +44,7 @@ write_requests() {
 
 run_caller() {
     rm -f "${WORK_DIR}/result" "${WORK_DIR}/request-args.json" "${WORK_DIR}/get-args.json"
+    PUSH_TYPE="${PUSH_TYPE-import}" \
     DATA_FILE="${WORK_DIR}/data.json" \
     SNAPSHOT_FILE="${WORK_DIR}/snapshot.json" \
     RELEASE_FILE="${WORK_DIR}/release.json" \
@@ -118,6 +119,16 @@ for data in '{}' '{"signOptions":{"bts":{}}}' '{"signOptions":{"bts":{"manifests
     [[ "$(<"${WORK_DIR}/result")" == "${EXPECTED_ARTIFACT}" ]]
     [[ $(wc -c < "${WORK_DIR}/result") -eq ${#EXPECTED_ARTIFACT} ]]
     [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
+    PUSH_TYPE=sign expect_failure 'Sign-only release without a recipe'
+    [[ "$(<"${WORK_DIR}/output")" == *'Sign-only releases require a BTS recipe'* ]]
+    [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
+done
+
+# A typo must fail instead of turning signing into an import.
+for push_type in '' sing; do
+    PUSH_TYPE="${push_type}" expect_failure 'Unknown push type'
+    [[ "$(<"${WORK_DIR}/output")" == *'Unsupported pushOptions.pushType for BTS:'* ]]
+    [[ ! -f "${WORK_DIR}/request-args.json" ]]
 done
 
 # Submit a recipe and return only the artifact from the completed worker.
@@ -160,10 +171,18 @@ jq -e '. == ["get", "internalrequest", "-n", "rhtap-releng-tenant",
 cmp "${WORK_DIR}/snapshot.json" "${WORK_DIR}/snapshot-original.json"
 cmp "${WORK_DIR}/data.json" "${WORK_DIR}/data-original.json"
 
+# Sign-only runs use the same real worker contract and return the signed artifact.
+PUSH_TYPE=sign run_caller
+[[ "$(<"${WORK_DIR}/result")" == "${RETURNED_ARTIFACT}" ]]
+check_request_args '["allowed-rpm","absent-rpm"]' test-author release-service-account \
+  check-principal@IPA.REDHAT.COM check-keytab check-keytab-secret
+
 # A configured recipe cannot silently hand off the original bundle.
 write_requests "${ARTIFACT_JSON}"
-expect_failure 'Worker returned the input for a configured recipe'
-[[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
+for push_type in import sign; do
+    PUSH_TYPE="${push_type}" expect_failure 'Worker returned the input for a configured recipe'
+    [[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
+done
 write_requests "${RETURNED_JSON}"
 
 # Sign requests require an eligible snapshot component, credentials and attribution.
@@ -241,6 +260,8 @@ yq -o=json "${TASK}" | jq -e '
   $defaults.taskTimeout == "0h25m0s" and ($defaults.signingRevision | test("^[a-f0-9]{40}$")) and
   $defaults.signingRepo == "https://gitlab.cee.redhat.com/signing/signing.git" and
   ([.spec.results[].name] == ["sourceDataArtifact"]) and
+  $defaults.pushType == "import" and
+  $env.PUSH_TYPE == "$(params.pushType)" and
   $env.TASKRUN_UID == "$(context.taskRun.uid)" and
   $env.REQUEST_NAMESPACE == "$(context.taskRun.namespace)" and
   $env.OCI_STORAGE == "$(params.ociStorage)" and
@@ -251,23 +272,28 @@ yq -o=json "${TASK}" | jq -e '
   $env.PIPELINE_TIMEOUT == "$(params.pipelineTimeout)" and $env.TASK_TIMEOUT == "$(params.taskTimeout)"
 ' > /dev/null
 
-# Check the actual DAG and result handoff, including promotion isolation.
+# Check the actual DAG and result handoff for each release operation.
 yq -o=json "${PIPELINE}" | jq -e \
   --arg signingRepo "$(yq -r '.spec.params[] | select(.name == "signingRepo").default' "${TASK}")" \
   --arg signingRevision "$(yq -r '.spec.params[] | select(.name == "signingRevision").default' "${TASK}")" '
   (.spec.params | map({key: .name, value: .default}) | from_entries) as $defaults |
   .spec.tasks as $tasks |
+  "$(tasks.collect-task-params.results.extractedValues[3])" as $pushType |
+  ($tasks[] | select(.name == "collect-task-params")) as $collect |
   ($tasks[] | select(.name == "bts-sign")) as $bts |
   ($tasks[] | select(.name == "push-rpm-to-koji")) as $koji |
+  ([.spec.finally[].name] == ["cleanup-internal-requests"]) and
+  ([$collect.params[] | select(.name == "keysToExtract") | .value | fromjson[] |
+     select(.resultIndex == 3)] ==
+    [{resultIndex: 3, key: ".pushOptions.pushType", default: "import"}]) and
   $bts.runAfter == ["verify-conforma"] and
   $koji.runAfter == ["bts-sign"] and
   $defaults.signingRepo == $signingRepo and $defaults.signingRevision == $signingRevision and
   ([$bts.params[] | select(.name == "signingRepo") | .value] == ["$(params.signingRepo)"]) and
   ([$bts.params[] | select(.name == "signingRevision") | .value] == ["$(params.signingRevision)"]) and
-  $bts.when == [{input: "$(tasks.collect-task-params.results.extractedValues[3])",
-                 operator: "notin", values: ["promote"]}] and
-  $koji.when == [{input: "$(tasks.collect-task-params.results.extractedValues[3])",
-                  operator: "notin", values: ["promote"]}] and
+  ([$bts.params[] | select(.name == "pushType") | .value] == [$pushType]) and
+  $bts.when == [{input: $pushType, operator: "notin", values: ["promote"]}] and
+  $koji.when == [{input: $pushType, operator: "in", values: ["import"]}] and
   ([$bts.params[] | select(.name == "sourceDataArtifact") | .value] ==
     ["$(tasks.reduce-snapshot.results.sourceDataArtifact)"]) and
   ([$bts.params[] | select(.name == "ociStorage") | .value] == ["$(params.ociStorage)"]) and
@@ -279,8 +305,7 @@ yq -o=json "${PIPELINE}" | jq -e \
       ([.params[] | select(.name == "sourceDataArtifact") | .value] ==
         ["$(tasks.reduce-snapshot.results.sourceDataArtifact)"]) and
       ([.runAfter[] | select(. == "bts-sign")] | length) == 0 and
-      .when == [{input: "$(tasks.collect-task-params.results.extractedValues[3])",
-                 operator: "in", values: ["promote"]}])
+       .when == [{input: $pushType, operator: "in", values: ["promote"]}])
 ' > /dev/null
 
-printf 'BTS submission, result handoff, failure paths, and import/promotion wiring passed.\n'
+printf 'BTS submission, result handoff, failure paths, and import/sign/promote wiring passed.\n'

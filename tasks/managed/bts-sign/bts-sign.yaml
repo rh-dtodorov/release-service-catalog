@@ -12,7 +12,12 @@ spec:
     and signOptions.signKeytab, and Release attribution. With no recipe, returns the
     input artifact without submitting an InternalRequest. With a recipe, requires
     an updated artifact from the signing worker before downstream import can run.
+    Sign-only runs require a recipe.
   params:
+    - name: pushType
+      type: string
+      description: Release operation; import allows recipe-free passthrough and sign requires a recipe
+      default: import
     - name: snapshotPath
       type: string
       description: Relative path to the reduced snapshot spec in the input Trusted Artifact
@@ -84,7 +89,7 @@ spec:
   results:
     - name: sourceDataArtifact
       type: string
-      description: Trusted Artifact returned by the completed BTS InternalRequest, or the input when no recipe is set
+      description: Trusted Artifact returned by BTS, or the input for an import without a recipe
   volumes:
     - name: workdir
       emptyDir: {}
@@ -140,6 +145,8 @@ spec:
           memory: 512Mi
           cpu: 100m
       env:
+        - name: PUSH_TYPE
+          value: $(params.pushType)
         - name: DATA_FILE
           value: $(params.dataDir)/$(params.dataPath)
         - name: SNAPSHOT_FILE
@@ -197,6 +204,13 @@ spec:
         printf 'BTS stage=%s namespace=%s pipelineRunUid=%s taskRunUid=%s\n' \
           "${STAGE}" "${REQUEST_NAMESPACE}" "${PIPELINERUN_UID}" "${TASKRUN_UID}"
         : "${SOURCE_DATA_ARTIFACT:?No input Trusted Artifact reference was provided}"
+        case "${PUSH_TYPE}" in
+          import|sign) ;;
+          *)
+            printf 'Unsupported pushOptions.pushType for BTS: %s\n' "${PUSH_TYPE}" >&2
+            exit 1
+            ;;
+        esac
         HAS_RECIPE=$(jq -er '
           .signOptions.bts |
           if . == null or . == {} or . == {"manifests": null} then "false"
@@ -206,6 +220,10 @@ spec:
           else error("signOptions.bts.manifests must be a non-empty object") end
         ' "${DATA_FILE}")
         if [[ "${HAS_RECIPE}" == "false" ]]; then
+          if [[ "${PUSH_TYPE}" == "sign" ]]; then
+            printf 'Sign-only releases require a BTS recipe\n' >&2
+            exit 1
+          fi
           printf '%s' "${SOURCE_DATA_ARTIFACT}" > "${RESULT_FILE}"
           printf 'No BTS recipe; returning the input artifact\n'
           exit 0

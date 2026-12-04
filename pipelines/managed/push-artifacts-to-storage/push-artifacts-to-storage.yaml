@@ -12,6 +12,9 @@ spec:
     On import with a BTS recipe, the managed caller signs and reconstructs RPMs through
     an InternalRequest and passes the returned artifact to Koji. An import without a
     recipe uses the original reduced release data.
+    Set pushOptions.pushType to sign in the managed release data to require a BTS
+    recipe and produce a signed artifact without importing to Koji or promoting.
+    The signed reference is available in the bts-sign task's sourceDataArtifact result.
     Promotion does not run BTS.
   params:
     - name: release
@@ -273,6 +276,8 @@ spec:
           - name: pathInRepo
             value: tasks/managed/bts-sign/bts-sign.yaml
       params:
+        - name: pushType
+          value: "$(tasks.collect-task-params.results.extractedValues[3])"
         - name: dataPath
           value: "$(tasks.collect-data.results.data)"
         - name: snapshotPath
@@ -342,8 +347,8 @@ spec:
         - bts-sign
       when:
         - input: $(tasks.collect-task-params.results.extractedValues[3])
-          operator: notin
-          values: ["promote"]
+          operator: in
+          values: ["import"]
     - name: push-artifacts-to-storage
       taskRef:
         resolver: "git"
