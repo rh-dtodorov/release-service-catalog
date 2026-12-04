@@ -12,7 +12,7 @@ spec:
     and signOptions.signKeytab, and Release attribution. With no recipe, returns the
     input artifact without submitting an InternalRequest. With a recipe, requires
     an updated artifact from the signing worker before downstream import can run.
-    Sign-only runs require a recipe.
+    Sign-only runs require the signing configuration and bundle pin from the ReleasePlanAdmission.
   params:
     - name: pushType
       type: string
@@ -27,6 +27,10 @@ spec:
     - name: releasePath
       type: string
       description: Relative path to the collected Release JSON used for attribution
+    - name: releasePlanAdmissionPath
+      type: string
+      description: Relative path to the collected ReleasePlanAdmission JSON, required for sign-only runs
+      default: ""
     - name: sourceDataArtifact
       type: string
       description: Input Trusted Artifact reference passed to the BTS worker
@@ -153,6 +157,8 @@ spec:
           value: $(params.dataDir)/$(params.snapshotPath)
         - name: RELEASE_FILE
           value: $(params.dataDir)/$(params.releasePath)
+        - name: RELEASE_PLAN_ADMISSION_FILE
+          value: $(params.dataDir)/$(params.releasePlanAdmissionPath)
         - name: SNAPSHOT_PATH
           value: $(params.snapshotPath)
         - name: DATA_PATH
@@ -227,6 +233,24 @@ spec:
           printf '%s' "${SOURCE_DATA_ARTIFACT}" > "${RESULT_FILE}"
           printf 'No BTS recipe; returning the input artifact\n'
           exit 0
+        fi
+        if [[ "${PUSH_TYPE}" == "sign" ]]; then
+          # Release data unions arrays. Only sign the configuration and input approved in the RPA.
+          if [[ ! -f "${RELEASE_PLAN_ADMISSION_FILE}" ]] || ! jq -es \
+            --slurpfile admission "${RELEASE_PLAN_ADMISSION_FILE}" '
+              $admission[0].spec.data as $approved |
+              $approved.pushOptions.signOnlyBundle as $bundle |
+              .[0] as $merged |
+              ($approved.pushOptions.pushType == "sign") and
+              ($bundle | type == "string" and test("^[^@]+@sha256:[a-f0-9]{64}$")) and
+              ($merged.signOptions == $approved.signOptions) and
+              ($merged.pushOptions == $approved.pushOptions) and
+              ($merged.mapping.components == $approved.mapping.components) and
+              ([.[1].components[].containerImage] == [$bundle])
+            ' "${DATA_FILE}" "${SNAPSHOT_FILE}" > /dev/null; then
+            printf 'Sign-only configuration and snapshot bundle must match the ReleasePlanAdmission\n' >&2
+            exit 1
+          fi
         fi
         ALLOWED_COMPONENTS=$(jq -ce '
           (if .signOptions.allowedComponents == null then [] else .signOptions.allowedComponents end) |

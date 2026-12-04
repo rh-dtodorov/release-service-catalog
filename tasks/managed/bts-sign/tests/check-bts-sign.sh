@@ -48,6 +48,7 @@ run_caller() {
     DATA_FILE="${WORK_DIR}/data.json" \
     SNAPSHOT_FILE="${WORK_DIR}/snapshot.json" \
     RELEASE_FILE="${WORK_DIR}/release.json" \
+    RELEASE_PLAN_ADMISSION_FILE="${WORK_DIR}/rpa.json" \
     SNAPSHOT_PATH="run/snapshot.json" \
     DATA_PATH="run/data.json" \
     SOURCE_DATA_ARTIFACT="${EXPECTED_ARTIFACT}" \
@@ -172,17 +173,54 @@ cmp "${WORK_DIR}/snapshot.json" "${WORK_DIR}/snapshot-original.json"
 cmp "${WORK_DIR}/data.json" "${WORK_DIR}/data-original.json"
 
 # Sign-only runs use the same real worker contract and return the signed artifact.
+SIGN_ONLY_BUNDLE='quay.io/example/input@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+jq --arg bundle "${SIGN_ONLY_BUNDLE}" '
+  .pushOptions = {pushType: "sign", signOnlyBundle: $bundle} |
+  .mapping.components = [{name: "allowed-rpm"}]
+' "${WORK_DIR}/data-original.json" > "${WORK_DIR}/sign-only-data.json"
+cp "${WORK_DIR}/sign-only-data.json" "${WORK_DIR}/data.json"
+jq --arg bundle "${SIGN_ONLY_BUNDLE}" '.components |= [.[0] + {containerImage: $bundle}]' \
+  "${WORK_DIR}/snapshot-original.json" > "${WORK_DIR}/sign-only-snapshot.json"
+cp "${WORK_DIR}/sign-only-snapshot.json" "${WORK_DIR}/snapshot.json"
+PUSH_TYPE=sign expect_failure 'Sign-only release without an RPA'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+jq '{spec: {data: .}}' "${WORK_DIR}/sign-only-data.json" > "${WORK_DIR}/rpa.json"
 PUSH_TYPE=sign run_caller
 [[ "$(<"${WORK_DIR}/result")" == "${RETURNED_ARTIFACT}" ]]
 check_request_args '["allowed-rpm","absent-rpm"]' test-author release-service-account \
   check-principal@IPA.REDHAT.COM check-keytab check-keytab-secret
 
+# Tenant data or a different snapshot cannot expand the scope of a sign-only run.
+for change in \
+    '.signOptions.bts.manifests["allowed-rpm"] += [.signOptions.bts.manifests["allowed-rpm"][0]]' \
+    '.signOptions.allowedComponents += ["other-rpm"]' \
+    '.signOptions.signPipelineServiceAccount = "other-account"' \
+    '.mapping.components += [{name: "other-rpm"}]' \
+    '.pushOptions.components = ["other-rpm"]'; do
+    jq "${change}" "${WORK_DIR}/sign-only-data.json" > "${WORK_DIR}/data.json"
+    PUSH_TYPE=sign expect_failure 'Sign-only release with tenant data changes'
+    [[ "$(<"${WORK_DIR}/output")" == *'must match the ReleasePlanAdmission'* ]]
+    [[ ! -f "${WORK_DIR}/request-args.json" ]]
+done
+cp "${WORK_DIR}/sign-only-data.json" "${WORK_DIR}/data.json"
+jq '.components[0].containerImage |= sub("cdef$"; "0000")' \
+  "${WORK_DIR}/sign-only-snapshot.json" > "${WORK_DIR}/snapshot.json"
+PUSH_TYPE=sign expect_failure 'Sign-only release with a different bundle'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+jq '.components += [{name: "other-rpm", containerImage: "quay.io/example/other@sha256:extra"}]' \
+  "${WORK_DIR}/sign-only-snapshot.json" > "${WORK_DIR}/snapshot.json"
+PUSH_TYPE=sign expect_failure 'Sign-only release with an unreduced snapshot'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+cp "${WORK_DIR}/sign-only-snapshot.json" "${WORK_DIR}/snapshot.json"
+
 # A configured recipe cannot silently hand off the original bundle.
 write_requests "${ARTIFACT_JSON}"
-for push_type in import sign; do
-    PUSH_TYPE="${push_type}" expect_failure 'Worker returned the input for a configured recipe'
-    [[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
-done
+PUSH_TYPE=sign expect_failure 'Worker returned the input for sign-only'
+[[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
+cp "${WORK_DIR}/snapshot-original.json" "${WORK_DIR}/snapshot.json"
+cp "${WORK_DIR}/data-original.json" "${WORK_DIR}/data.json"
+expect_failure 'Worker returned the input for an import with a recipe'
+[[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
 write_requests "${RETURNED_JSON}"
 
 # Sign requests require an eligible snapshot component, credentials and attribution.
@@ -262,6 +300,7 @@ yq -o=json "${TASK}" | jq -e '
   ([.spec.results[].name] == ["sourceDataArtifact"]) and
   $defaults.pushType == "import" and
   $env.PUSH_TYPE == "$(params.pushType)" and
+  $env.RELEASE_PLAN_ADMISSION_FILE == "$(params.dataDir)/$(params.releasePlanAdmissionPath)" and
   $env.TASKRUN_UID == "$(context.taskRun.uid)" and
   $env.REQUEST_NAMESPACE == "$(context.taskRun.namespace)" and
   $env.OCI_STORAGE == "$(params.ociStorage)" and
@@ -292,6 +331,8 @@ yq -o=json "${PIPELINE}" | jq -e \
   ([$bts.params[] | select(.name == "signingRepo") | .value] == ["$(params.signingRepo)"]) and
   ([$bts.params[] | select(.name == "signingRevision") | .value] == ["$(params.signingRevision)"]) and
   ([$bts.params[] | select(.name == "pushType") | .value] == [$pushType]) and
+  ([$bts.params[] | select(.name == "releasePlanAdmissionPath") | .value] ==
+    ["$(tasks.collect-data.results.releasePlanAdmission)"]) and
   $bts.when == [{input: $pushType, operator: "notin", values: ["promote"]}] and
   $koji.when == [{input: $pushType, operator: "in", values: ["import"]}] and
   ([$bts.params[] | select(.name == "sourceDataArtifact") | .value] ==

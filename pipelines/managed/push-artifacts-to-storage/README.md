@@ -4,8 +4,8 @@ Tekton pipeline to push rpms into the artifact storage instance.
 On import with a BTS recipe, the managed caller signs and reconstructs RPMs through
 an InternalRequest and passes the returned artifact to Koji. An import without a
 recipe uses the original reduced release data.
-Set pushOptions.pushType to sign in the managed release data to require a BTS
-recipe and produce a signed artifact without importing to Koji or promoting.
+Set pushOptions.pushType to sign in the ReleasePlanAdmission with a BTS recipe
+and a digest-pinned pushOptions.signOnlyBundle to sign without Koji import or promotion.
 The signed reference is available in the bts-sign task's sourceDataArtifact result.
 Promotion does not run BTS.
 
