@@ -91,6 +91,8 @@ spec:
       description: The name of the key in the ConfigMap that contains the CA bundle data
       default: ca-bundle.crt
   results:
+    - name: retry-safety
+      description: JSON report on whether the task is safe to retry
     - name: signRegistryAccessPath
       type: string
       description: |
@@ -154,7 +156,7 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: publish-pyxis-repository
-      image: quay.io/konflux-ci/release-service-utils@sha256:0500c0e70b08ee3371ceac717d78436cfcb621ca1545b0f91081db19f223cd6f
+      image: quay.io/konflux-ci/release-service-utils@sha256:1ce2457923e826e961f45b3baf1f060145f15f07d476065b4342068ab6e67430
       computeResources:
         limits:
           memory: 128Mi
@@ -165,6 +167,8 @@ spec:
         - name: pyxis-secret-vol
           mountPath: "/etc/secrets"
       env:
+        - name: RESULT_RETRY_SAFETY
+          value: "$(results.retry-safety.path)"
         - name: PYXIS_SECRET_MOUNT
           value: /etc/secrets
         - name: PARAM_DATA_DIR
@@ -181,7 +185,10 @@ spec:
           value: $(results.signRegistryAccessPath.path)
         - name: TASK_NAME
           value: $(context.task.name)
-      command: ["/home/scripts/python/tasks/managed/publish_pyxis_repository.py"]
+      command: ["python3"]
+      args:
+        - -m
+        - release_service_utils.tasks.managed.publish_pyxis_repository
     - name: create-trusted-artifact
       computeResources:
         limits:

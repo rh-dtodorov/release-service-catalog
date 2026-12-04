@@ -93,7 +93,7 @@ spec:
     - name: signingRevision
       type: string
       description: Git revision (branch, tag, or commit) in the signing repository
-      default: "69db744bdb9c4f4df48ccf24a3baf25bd39cbf51"
+      default: "ed6ec9c395c3525ff54617d3b7b08b7a8ceb00a1"
     - name: signPipeline
       type: string
       description: Name of the internal pipeline to use for container signing
@@ -111,6 +111,8 @@ spec:
       description: The name of the key in the ConfigMap that contains the CA bundle data
       default: ca-bundle.crt
   results:
+    - name: retry-safety
+      description: JSON report on whether the task is safe to retry
     - description: Produced trusted data artifact
       name: sourceDataArtifact
       type: string
@@ -170,7 +172,7 @@ spec:
           value: $(params.sourceDataArtifact)
 
     - name: sign-image
-      image: quay.io/konflux-ci/release-service-utils@sha256:da48275d90ecd65e2aec9c71f74b86314ce6ceb81dc3045d5c7546c9548273e8
+      image: quay.io/konflux-ci/release-service-utils@sha256:1ce2457923e826e961f45b3baf1f060145f15f07d476065b4342068ab6e67430
       computeResources:
         limits:
           memory: 4Gi
@@ -182,13 +184,16 @@ spec:
         - name: pyxis-secret-vol
           mountPath: "/etc/secrets"
       env:
+        - name: RESULT_RETRY_SAFETY
+          value: "$(results.retry-safety.path)"
         - name: PYXIS_CERT_PATH
           value: /etc/secrets/cert
         - name: PYXIS_KEY_PATH
           value: /etc/secrets/key
-      command:
-        - rh_direct_sign_image.py
+      command: ["python3"]
       args:
+        - -m
+        - release_service_utils.tasks.managed.rh_direct_sign_image
         - "--pyxis-server"
         - "$(params.pyxisServer)"
         - "--snapshot"

@@ -134,12 +134,12 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: pull-and-push-images-to-marketplaces
-      image: quay.io/konflux-ci/release-service-utils@sha256:17e594729947b9313ce32c9dc0ec10a12f29407fb1360c7706a317af85972b8e
+      image: quay.io/konflux-ci/release-service-utils@sha256:1ce2457923e826e961f45b3baf1f060145f15f07d476065b4342068ab6e67430
       computeResources:
         limits:
-          memory: 1Gi
+          memory: 2Gi
         requests:
-          memory: 1Gi
+          memory: 2Gi
           cpu: 450m
       volumeMounts:
         - name: cloud-marketplaces-secret-vol

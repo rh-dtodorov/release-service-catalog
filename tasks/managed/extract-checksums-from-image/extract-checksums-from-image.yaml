@@ -124,7 +124,7 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: extract-checksums-from-image
-      image: quay.io/konflux-ci/release-service-utils@sha256:9662fe3a1cea0cac79c4504abbaa13b6366b5ec5b9aadeaff0395da574c5ac72
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
       computeResources:
         limits:
           memory: 512Mi
@@ -145,8 +145,9 @@ spec:
           value: $(params.image_binaries_path)
       command: ["python3"]
       args:
-        - "-u"
-        - "/home/scripts/python/tasks/managed/extract_checksums_from_image.py"
+        - -u
+        - -m
+        - release_service_utils.tasks.managed.extract_checksums_from_image
     - name: create-trusted-artifact
       computeResources:
         limits:

@@ -16,6 +16,10 @@ spec:
     and the npm-closure-index on Quay. Quay refs and the TL npm registry URL
     come from RPA pulp.complianceImagePrefix, pulp.closureIndexImage, and
     pulp.npmRegistryUrl (defaults keep calunga npm PoC behaviour).
+    extract-npm-artifacts trustedProvenanceNamespaces is the Snapshot
+    namespace (collect-data.snapshotNamespace), not the task default.
+    create-advisory runs when data.lightwell.createAdvisory is "true"
+    (default); set "false" to skip Errata advisory creation.
 
   params:
     - name: release
@@ -189,6 +193,11 @@ spec:
                 "resultIndex": 7,
                 "key": ".pulp.npmRegistryUrl",
                 "default": "https://packages.redhat.com/api/pulp-content/public-trusted-libraries/javascript"
+              },
+              {
+                "resultIndex": 8,
+                "key": ".lightwell.createAdvisory",
+                "default": "true"
               }
             ]
 
@@ -252,7 +261,7 @@ spec:
           - name: url
             value: https://github.com/conforma/tekton-catalog
           - name: revision
-            value: "0004edc302b83067034bffbd17677299900273f9"
+            value: "c424bc599b295c65a231e02b5ef5febd3a081e0a"
           - name: pathInRepo
             value: "tasks/verify-conforma-konflux-ta/0.1/verify-conforma-konflux-ta.yaml"
       params:
@@ -270,6 +279,8 @@ spec:
           value: $(params.enterpriseContractExtraRuleData)
         - name: SOURCE_DATA_ARTIFACT
           value: "$(tasks.reduce-snapshot.results.sourceDataArtifact)"
+        - name: COLLECTOR_DATA
+          value: "/var/workdir/conforma/$(tasks.collect-data.results.data)"
         - name: CERTIFICATE_IDENTITY
           value: "$(tasks.collect-signing-params.results.tektonChainsIdentity)"
         - name: CERTIFICATE_OIDC_ISSUER
@@ -315,6 +326,8 @@ spec:
           value: $(params.trustedArtifactsDebug)
         - name: ociArtifactExpiresAfter
           value: $(params.ociArtifactExpiresAfter)
+        - name: trustedProvenanceNamespaces
+          value: $(tasks.collect-data.results.snapshotNamespace)
       runAfter:
         - verify-conforma
 
@@ -406,6 +419,10 @@ spec:
         - push-npm-pulp
 
     - name: create-advisory
+      when:
+        - input: "$(tasks.collect-task-params.results.extractedValues[8])"
+          operator: in
+          values: ["true"]
       taskRef:
         resolver: "git"
         params:
@@ -444,6 +461,7 @@ spec:
           value: $(params.ociArtifactExpiresAfter)
       runAfter:
         - push-npm-closure
+        - collect-task-params
 
   finally:
     - name: cleanup-internal-requests

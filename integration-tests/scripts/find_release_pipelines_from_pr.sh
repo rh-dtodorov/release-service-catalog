@@ -126,9 +126,6 @@ _emit_integration_testcase_string() {
     # remove leading spaces
     pipeline_name="${pipeline_name//[[:space:]]/}"
     case "$pipeline_name" in
-      "blob-signing-pipeline")
-        TEMP_MANAGED_PIPELINENAMES+=("release-to-github")
-        ;;
       "check-embargoed-cves")
         TEMP_MANAGED_PIPELINENAMES+=("push-artifacts-to-cdn" "push-disk-images-to-marketplaces" \
           "push-rpms-to-pulp" "release-to-github" "rh-advisories")
@@ -227,7 +224,7 @@ _emit_integration_testcase_string() {
   "rhtap-service-push" "rh-push-to-registry-redhat-io" "rh-push-helm-chart-to-registry-redhat-io" \
   "rh-push-to-external-registry" "rh-push-to-external-registry-multi-component" \
   "push-to-addons-registry" \
-  "push-rpms-to-pulp" "push-artifacts-to-cdn" "push-disk-images")
+  "push-rpms-to-pulp" "push-artifacts-to-cdn" "push-disk-images" "push-to-cspv2")
 
   declare -a SELECTED_TESTCASES=()
 
