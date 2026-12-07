@@ -12,9 +12,13 @@ spec:
     On import with a BTS recipe, the managed caller signs and reconstructs RPMs through
     an InternalRequest and passes the returned artifact to Koji. An import without a
     recipe uses the original reduced release data.
-    Set pushOptions.pushType to sign in the ReleasePlanAdmission with a BTS recipe
-    and a digest-pinned pushOptions.signOnlyBundle to sign without Koji import or promotion.
-    The signed reference is available in the bts-sign task's sourceDataArtifact result.
+    Set pushOptions.pushType to sign with a BTS recipe and a digest-pinned
+    pushOptions.signOnlyBundle to sign without Koji import or promotion.
+    For a full BTS test followed by Brew-stage draft import, set pushOptions.pushType to
+    sign-and-import with a recipe, a digest-pinned pushOptions.signAndImportBundle,
+    koji_profile set to brew-stage and koji_import_draft set to true.
+    Configure these settings in the ReleasePlanAdmission. Both paths expose the signed
+    reference in the bts-sign task's sourceDataArtifact result and skip promotion.
     Promotion does not run BTS.
   params:
     - name: release
@@ -350,7 +354,7 @@ spec:
       when:
         - input: $(tasks.collect-task-params.results.extractedValues[3])
           operator: in
-          values: ["import"]
+          values: ["import", "sign-and-import"]
     - name: push-artifacts-to-storage
       taskRef:
         resolver: "git"

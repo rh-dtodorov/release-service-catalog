@@ -12,11 +12,13 @@ spec:
     and signOptions.signKeytab, and Release attribution. With no recipe, returns the
     input artifact without submitting an InternalRequest. With a recipe, requires
     an updated artifact from the signing worker before downstream import can run.
-    Sign-only runs require the signing configuration and bundle pin from the ReleasePlanAdmission.
+    The sign and sign-and-import test modes require the signing and routing
+    configuration and bundle pin from the ReleasePlanAdmission. The latter mode
+    permits only a Brew-stage draft import.
   params:
     - name: pushType
       type: string
-      description: Release operation; import allows recipe-free passthrough and sign requires a recipe
+      description: Release operation; sign and sign-and-import require a recipe, while import allows passthrough
       default: import
     - name: snapshotPath
       type: string
@@ -29,7 +31,7 @@ spec:
       description: Relative path to the collected Release JSON used for attribution
     - name: releasePlanAdmissionPath
       type: string
-      description: Relative path to the collected ReleasePlanAdmission JSON, required for sign-only runs
+      description: Relative path to the collected ReleasePlanAdmission JSON, required for sign and sign-and-import
       default: ""
     - name: sourceDataArtifact
       type: string
@@ -210,8 +212,11 @@ spec:
         printf 'BTS stage=%s namespace=%s pipelineRunUid=%s taskRunUid=%s\n' \
           "${STAGE}" "${REQUEST_NAMESPACE}" "${PIPELINERUN_UID}" "${TASKRUN_UID}"
         : "${SOURCE_DATA_ARTIFACT:?No input Trusted Artifact reference was provided}"
+        BUNDLE_FIELD=""
         case "${PUSH_TYPE}" in
-          import|sign) ;;
+          import) ;;
+          sign) BUNDLE_FIELD=signOnlyBundle ;;
+          sign-and-import) BUNDLE_FIELD=signAndImportBundle ;;
           *)
             printf 'Unsupported pushOptions.pushType for BTS: %s\n' "${PUSH_TYPE}" >&2
             exit 1
@@ -226,29 +231,40 @@ spec:
           else error("signOptions.bts.manifests must be a non-empty object") end
         ' "${DATA_FILE}")
         if [[ "${HAS_RECIPE}" == "false" ]]; then
-          if [[ "${PUSH_TYPE}" == "sign" ]]; then
-            printf 'Sign-only releases require a BTS recipe\n' >&2
+          if [[ -n "${BUNDLE_FIELD}" ]]; then
+            printf 'BTS test mode %s requires a BTS recipe\n' "${PUSH_TYPE}" >&2
             exit 1
           fi
           printf '%s' "${SOURCE_DATA_ARTIFACT}" > "${RESULT_FILE}"
           printf 'No BTS recipe; returning the input artifact\n'
           exit 0
         fi
-        if [[ "${PUSH_TYPE}" == "sign" ]]; then
+        if [[ -n "${BUNDLE_FIELD}" ]]; then
           # Release data unions arrays. Only sign the configuration and input approved in the RPA.
           if [[ ! -f "${RELEASE_PLAN_ADMISSION_FILE}" ]] || ! jq -es \
+            --arg mode "${PUSH_TYPE}" --arg bundleField "${BUNDLE_FIELD}" \
             --slurpfile admission "${RELEASE_PLAN_ADMISSION_FILE}" '
               $admission[0].spec.data as $approved |
-              $approved.pushOptions.signOnlyBundle as $bundle |
+              $approved.pushOptions[$bundleField] as $bundle |
               .[0] as $merged |
-              ($approved.pushOptions.pushType == "sign") and
+              ($approved.pushOptions.pushType == $mode) and
               ($bundle | type == "string" and test("^[^@]+@sha256:[a-f0-9]{64}$")) and
               ($merged.signOptions == $approved.signOptions) and
               ($merged.pushOptions == $approved.pushOptions) and
               ($merged.mapping.components == $approved.mapping.components) and
               ([.[1].components[].containerImage] == [$bundle])
             ' "${DATA_FILE}" "${SNAPSHOT_FILE}" > /dev/null; then
-            printf 'Sign-only configuration and snapshot bundle must match the ReleasePlanAdmission\n' >&2
+            printf 'BTS test configuration and snapshot bundle must match the ReleasePlanAdmission\n' >&2
+            exit 1
+          fi
+          if [[ "${PUSH_TYPE}" == "sign-and-import" ]] && ! jq -e '
+            .pushOptions.koji_profile == "brew-stage" and .pushOptions.koji_import_draft == true and
+            ((.pushOptions.koji_tags // []) == []) and
+            ([.pushOptions | .pushPipelineImage, .pushKeytab.principal, .pushKeytab.name, .pushKeytab.secret] |
+             all(type == "string" and test("\\S")))
+          ' "${DATA_FILE}" > /dev/null; then
+            printf '%s\n' \
+              'BTS sign-and-import requires Brew-stage draft import, importer settings, and no extra tags' >&2
             exit 1
           fi
         fi
@@ -263,6 +279,14 @@ spec:
           then [.[].name | select(. as $name | $allowed | index($name))]
           else error("snapshot components must have non-empty names") end
         ' "${SNAPSHOT_FILE}")
+        if [[ "${PUSH_TYPE}" == "sign-and-import" ]] && ! jq -e --argjson selected "${SELECTED_COMPONENTS}" '
+          ($selected | length == 1) and
+          ([.mapping.components[].name] == $selected) and
+          ((.pushOptions.components // $selected) == $selected)
+        ' "${DATA_FILE}" > /dev/null; then
+          printf 'BTS sign-and-import requires exactly the signed component to be selected for import\n' >&2
+          exit 1
+        fi
         if [[ "${SELECTED_COMPONENTS}" == "[]" ]]; then
           printf 'BTS recipe requires an allowed snapshot component\n' >&2
           exit 1

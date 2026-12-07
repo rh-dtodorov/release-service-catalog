@@ -120,9 +120,11 @@ for data in '{}' '{"signOptions":{"bts":{}}}' '{"signOptions":{"bts":{"manifests
     [[ "$(<"${WORK_DIR}/result")" == "${EXPECTED_ARTIFACT}" ]]
     [[ $(wc -c < "${WORK_DIR}/result") -eq ${#EXPECTED_ARTIFACT} ]]
     [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
-    PUSH_TYPE=sign expect_failure 'Sign-only release without a recipe'
-    [[ "$(<"${WORK_DIR}/output")" == *'Sign-only releases require a BTS recipe'* ]]
-    [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
+    for mode in sign sign-and-import; do
+        PUSH_TYPE="${mode}" expect_failure "${mode} release without a recipe"
+        [[ "$(<"${WORK_DIR}/output")" == *'requires a BTS recipe'* ]]
+        [[ ! -f "${WORK_DIR}/request-args.json" && ! -f "${WORK_DIR}/get-args.json" ]]
+    done
 done
 
 # A typo must fail instead of turning signing into an import.
@@ -213,8 +215,58 @@ PUSH_TYPE=sign expect_failure 'Sign-only release with an unreduced snapshot'
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
 cp "${WORK_DIR}/sign-only-snapshot.json" "${WORK_DIR}/snapshot.json"
 
+# Full-cycle tests sign the pinned input and return the rewritten artifact for Brew stage.
+jq '
+  .pushOptions |= {
+    pushType: "sign-and-import", signAndImportBundle: .signOnlyBundle,
+    koji_profile: "brew-stage", koji_import_draft: true,
+    pushPipelineImage: "quay.io/example/stage-importer",
+    pushKeytab: {name: "keytab", principal: "test-importer@IPA.REDHAT.COM", secret: "stage-importer"}
+  }
+' "${WORK_DIR}/sign-only-data.json" > "${WORK_DIR}/stage-import-data.json"
+cp "${WORK_DIR}/stage-import-data.json" "${WORK_DIR}/data.json"
+jq '{spec: {data: .}}' "${WORK_DIR}/data.json" > "${WORK_DIR}/rpa.json"
+PUSH_TYPE=sign-and-import run_caller
+[[ "$(<"${WORK_DIR}/result")" == "${RETURNED_ARTIFACT}" ]]
+check_request_args '["allowed-rpm","absent-rpm"]' test-author release-service-account \
+  check-principal@IPA.REDHAT.COM check-keytab check-keytab-secret
+
+# A test admission cannot make a production import, non-draft import or empty import valid.
+for change in \
+    '.pushOptions.koji_profile = "brew"' \
+    'del(.pushOptions.koji_import_draft)' \
+    '.pushOptions.koji_import_draft = false' \
+    '.pushOptions.koji_import_draft = "true"' \
+    '.pushOptions.pushPipelineImage = ""' \
+    'del(.pushOptions.pushKeytab.secret)' \
+    '.pushOptions.koji_tags = ["other-tag"]' \
+    '.mapping.components = [{name: "other-rpm"}]' \
+    '.pushOptions.components = ["other-rpm"]'; do
+    jq "${change}" "${WORK_DIR}/stage-import-data.json" > "${WORK_DIR}/data.json"
+    jq '{spec: {data: .}}' "${WORK_DIR}/data.json" > "${WORK_DIR}/rpa.json"
+    PUSH_TYPE=sign-and-import expect_failure "Invalid stage import: ${change}"
+    [[ "$(<"${WORK_DIR}/output")" == *'BTS sign-and-import requires'* ]]
+    [[ ! -f "${WORK_DIR}/request-args.json" ]]
+done
+cp "${WORK_DIR}/stage-import-data.json" "${WORK_DIR}/data.json"
+jq '{spec: {data: .}}' "${WORK_DIR}/data.json" > "${WORK_DIR}/rpa.json"
+jq '.pushOptions.pushKeytab.secret = "other-importer"' "${WORK_DIR}/stage-import-data.json" > "${WORK_DIR}/data.json"
+PUSH_TYPE=sign-and-import expect_failure 'Stage import with a tenant-supplied importer credential'
+[[ "$(<"${WORK_DIR}/output")" == *'must match the ReleasePlanAdmission'* ]]
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+cp "${WORK_DIR}/stage-import-data.json" "${WORK_DIR}/data.json"
+jq '.components[0].containerImage |= sub("cdef$"; "0000")' \
+  "${WORK_DIR}/sign-only-snapshot.json" > "${WORK_DIR}/snapshot.json"
+PUSH_TYPE=sign-and-import expect_failure 'Stage import with a different bundle'
+[[ ! -f "${WORK_DIR}/request-args.json" ]]
+cp "${WORK_DIR}/sign-only-snapshot.json" "${WORK_DIR}/snapshot.json"
+
 # A configured recipe cannot silently hand off the original bundle.
 write_requests "${ARTIFACT_JSON}"
+PUSH_TYPE=sign-and-import expect_failure 'Worker returned the input for stage import'
+[[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
+cp "${WORK_DIR}/sign-only-data.json" "${WORK_DIR}/data.json"
+jq '{spec: {data: .}}' "${WORK_DIR}/data.json" > "${WORK_DIR}/rpa.json"
 PUSH_TYPE=sign expect_failure 'Worker returned the input for sign-only'
 [[ "$(<"${WORK_DIR}/output")" == *'BTS signing returned the input artifact'* ]]
 cp "${WORK_DIR}/snapshot-original.json" "${WORK_DIR}/snapshot.json"
@@ -334,7 +386,7 @@ yq -o=json "${PIPELINE}" | jq -e \
   ([$bts.params[] | select(.name == "releasePlanAdmissionPath") | .value] ==
     ["$(tasks.collect-data.results.releasePlanAdmission)"]) and
   $bts.when == [{input: $pushType, operator: "notin", values: ["promote"]}] and
-  $koji.when == [{input: $pushType, operator: "in", values: ["import"]}] and
+   $koji.when == [{input: $pushType, operator: "in", values: ["import", "sign-and-import"]}] and
   ([$bts.params[] | select(.name == "sourceDataArtifact") | .value] ==
     ["$(tasks.reduce-snapshot.results.sourceDataArtifact)"]) and
   ([$bts.params[] | select(.name == "ociStorage") | .value] == ["$(params.ociStorage)"]) and
@@ -349,4 +401,4 @@ yq -o=json "${PIPELINE}" | jq -e \
        .when == [{input: $pushType, operator: "in", values: ["promote"]}])
 ' > /dev/null
 
-printf 'BTS submission, result handoff, failure paths, and import/sign/promote wiring passed.\n'
+printf 'BTS submission, result handoff, failure paths, and import/sign/sign-and-import/promote wiring passed.\n'
