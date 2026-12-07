@@ -30,6 +30,9 @@ NO_CVE="true" # Default to false
 # Pyxis API base URL
 PYXIS_URL="https://pyxis.preprod.api.redhat.com/"
 
+# shellcheck source=../scripts/setup-trusted-artifacts-docker-config.sh
+source "${SCRIPT_DIR}/scripts/setup-trusted-artifacts-docker-config.sh"
+
 # Merge two base64-encoded .dockerconfigjson payloads; keeps the first config and unions auths.
 merge_push_docker_configjson_from_b64() {
     local local_b64="${1}" shared_b64="${2}"
@@ -273,8 +276,10 @@ get_pyxis_image_ids_from_release() {
     # The subshell ensures the temp directory is removed even on early exit,
     # and the trap is scoped to the subshell only.
     image_ids="$(
-        trap 'rm -rf "${oci_artifact_dir}"' EXIT
-        oras blob fetch "${oci_artifact}" --output - | tar -C "${oci_artifact_dir}" --no-overwrite-dir -zxmf -
+        trap 'rm -rf "${oci_artifact_dir}"; cleanup_trusted_artifacts_docker_config' EXIT
+        setup_trusted_artifacts_docker_config "${managed_namespace}" "${managed_sa_name}"
+        oras blob fetch --registry-config "${TRUSTED_ARTIFACTS_REGISTRY_CONFIG}" \
+            "${oci_artifact}" --output - | tar -C "${oci_artifact_dir}" --no-overwrite-dir -zxmf -
 
         mapfile -t pyxis_files < <(find "${oci_artifact_dir}" -name "pyxis.json")
         if (( ${#pyxis_files[@]} != 1 )); then
@@ -388,6 +393,18 @@ verify_single_release() {
         echo "✅ Found merge request URL: ${merge_request_url}"
     else
         echo "🔴 merge_requests[0].url is empty, missing, or invalid (got: '${merge_request_url}')"
+        failures=$((failures + 1))
+    fi
+
+    # Check that collect-data merged the repositories tags from the RP and RPA
+    echo ""
+    echo "Checking that collect-data merged the repositories tags and both were pushed..."
+    local pushed_urls
+    pushed_urls="$(jq -r '.status.artifacts.images[0]?.urls[]? // empty' <<< "${release_json}")"
+    if grep -q ':rp-tag$' <<< "${pushed_urls}" && grep -q ':rpa-tag$' <<< "${pushed_urls}"; then
+        echo "✅ rp-tag and rpa-tag were both pushed"
+    else
+        echo "🔴 Missing rp-tag or rpa-tag in pushed image urls: ${pushed_urls}"
         failures=$((failures + 1))
     fi
 

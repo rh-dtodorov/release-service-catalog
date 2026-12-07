@@ -95,7 +95,7 @@ spec:
         mountPath: /var/workdir
   steps:
     - name: prepare-workdir
-      image: quay.io/konflux-ci/release-service-utils@sha256:5546fa78d3c88d7b6a2e8cff8902f7757f00541d0bbaf113b9f293133894afa3
+      image: quay.io/konflux-ci/release-service-utils@sha256:6d4dee971855fe55724c16b049e21a396287b53766ffd3fa984ee91895e9f099
       computeResources:
         limits:
           memory: 32Mi
@@ -130,7 +130,7 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: upload
-      image: quay.io/redhat-user-workloads/calunga-tenant/plumbing-utils@sha256:448254007aee61db02bf41eb9b7d03e7449e5b6b8dc8743b51d62f832b1af0c6
+      image: quay.io/redhat-user-workloads/calunga-tenant/plumbing-utils@sha256:d3698ad2620ebfaeeb6be9d39969a237a443bb00395b1b972af301e16572e946
       script: |
         #!/usr/bin/env bash
         set -euo pipefail

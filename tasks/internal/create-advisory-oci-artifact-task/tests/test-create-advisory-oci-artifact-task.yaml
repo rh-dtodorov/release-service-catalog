@@ -12,7 +12,9 @@ spec:
         name: create-advisory-oci-artifact-task
       params:
         - name: advisory_url
-          value: https://some-url.com/advisory.yaml
+          value: https://some-url.com/group/project/-/raw/main/path/to/advisory.yaml
+        - name: advisory_secret_name
+          value: create-advisory-oci-artifact-test-secret
         - name: internalRequestPipelineRunName
           value: "test-app"
     - name: check-result
@@ -31,7 +33,7 @@ spec:
             type: string
         steps:
           - name: check-result
-            image: quay.io/konflux-ci/release-service-utils@sha256:5546fa78d3c88d7b6a2e8cff8902f7757f00541d0bbaf113b9f293133894afa3
+            image: quay.io/konflux-ci/release-service-utils@sha256:f6ad878283f200530979c12b41b9a24a16b28f16d197dcc0c7b0da97a54111bb
             script: |
               #!/usr/bin/env bash
               set -eux

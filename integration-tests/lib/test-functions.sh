@@ -197,33 +197,21 @@ cleanup_resources() {
     echo "Cleanup log file: ${cleanup_log_file}"
     echo -e "\n--- Cleanup Log ---" > "${cleanup_log_file}"
 
-    # Clean up component repository
-    echo "Deleting Github repository ${component_repo_name} ..." >> "${cleanup_log_file}"
-    "${SUITE_DIR}/../scripts/delete-repository.sh" "${component_repo_name}"
-
-    # Clean up component2 repository if it exists and is different from component repo
-    if [ -n "${component2_repo_name}" ] && [ "${component2_repo_name}" != "${component_repo_name}" ]; then
-      echo "Deleting Github repository ${component2_repo_name} ..." >> "${cleanup_log_file}"
-      "${SUITE_DIR}/../scripts/delete-repository.sh" "${component2_repo_name}"
-    fi
-
-    # Clean up optin repository if it exists and is different from component repo
-    if [ -n "${optin_component_repo_name}" ] && [ "${optin_component_repo_name}" != "${component_repo_name}" ]; then
-      echo "Deleting Github repository ${optin_component_repo_name} ..." >> "${cleanup_log_file}"
-      "${SUITE_DIR}/../scripts/delete-repository.sh" "${optin_component_repo_name}"
-    fi
-
-    # Clean up optin component 1 repository
-    if [ -n "${optin_component_1_repo_name}" ]; then
-      echo "Deleting Github repository ${optin_component_1_repo_name} ..." >> "${cleanup_log_file}"
-      "${SUITE_DIR}/../scripts/delete-repository.sh" "${optin_component_1_repo_name}"
-    fi
-
-    # Clean up optin component 2 repository if it exists and is different from component repo
-    if [ -n "${optin_component_2_repo_name}" ] && [ "${optin_component_2_repo_name}" != "${component_repo_name}" ]; then
-      echo "Deleting Github repository ${optin_component_2_repo_name} ..." >> "${cleanup_log_file}"
-      "${SUITE_DIR}/../scripts/delete-repository.sh" "${optin_component_2_repo_name}"
-    fi
+    # Clean up the component GitHub repositories. Iterate PTSV_COMPONENTS so any
+    # component a suite adds is covered automatically (matches how they are
+    # created). Deduplicate, since some components share one repo (e.g.
+    # component2 reuses the component repo, multi_happy_component_2 reuses
+    # multi_happy_component_1's) so each repo is deleted only once.
+    local _deleted_repos=" "
+    for component in ${PTSV_COMPONENTS}; do
+      local _rv="${component}_repo_name"
+      local _repo="${!_rv}"
+      if [ -n "${_repo}" ] && [[ "${_deleted_repos}" != *" ${_repo} "* ]]; then
+        echo "Deleting Github repository ${_repo} ..." >> "${cleanup_log_file}"
+        "${SUITE_DIR}/../scripts/delete-repository.sh" "${_repo}"
+        _deleted_repos="${_deleted_repos}${_repo} "
+      fi
+    done
 
     if [ -n "$tmpDir" ] && [ -d "$tmpDir" ]; then
         echo "Deleting test resources..." | tee -a "${cleanup_log_file}"
@@ -419,6 +407,13 @@ create_kubernetes_resources() {
     resolve_symlinks_for_kustomize "${SUITE_DIR}/resources/tenant" "$tmpDir/tenant"
     resolve_symlinks_for_kustomize "${SUITE_DIR}/resources/managed" "$tmpDir/managed"
 
+    # Optional suite hook: adjust the copied tenant kustomization before building
+    # (e.g. drop Component files for scenarios not enabled this run). Operates on
+    # the tmpDir copy, so the source resources are untouched. No-op if undefined.
+    if type filter_tenant_kustomization &>/dev/null; then
+        filter_tenant_kustomization "$tmpDir/tenant"
+    fi
+
     # Apply infrastructure secrets first (if they exist) - these persist across test runs
     local managed_infra_secrets_file="$tmpDir/managed/secrets/managed-infra-secrets.yaml"
     if [ -f "${managed_infra_secrets_file}" ]; then
@@ -429,16 +424,21 @@ create_kubernetes_resources() {
 
     echo "Building and applying tenant resources..."
     kustomize build "$tmpDir/tenant" | envsubst > "$tmpDir/tenant-resources.yaml"
+    # Omit an unset pipeline override so Build Service selects its default.
+    # kubectl 1.27 apply drops all annotations when any value is null.
+    yq -i 'del(select(.kind == "Component") |
+        .metadata.annotations."build.appstudio.openshift.io/pipeline" |
+        select(. == null or . == ""))' "$tmpDir/tenant-resources.yaml"
     local max_retries=5
     local attempt
     for attempt in $(seq 1 "${max_retries}"); do
-        if kubectl create -f "$tmpDir/tenant-resources.yaml" -n "${tenant_namespace}"; then
+        if kubectl apply -f "$tmpDir/tenant-resources.yaml" -n "${tenant_namespace}"; then
             break
         fi
         if [ "${attempt}" -eq "${max_retries}" ]; then
-            log_error "kubectl create tenant resources failed after ${max_retries} attempts"
+            log_error "kubectl apply tenant resources failed after ${max_retries} attempts"
         fi
-        echo "Retrying kubectl create tenant resources (attempt ${attempt}/${max_retries})..."
+        echo "Retrying kubectl apply tenant resources (attempt ${attempt}/${max_retries})..."
         sleep "$((1 + RANDOM % 3))"
     done
 
@@ -1099,6 +1099,174 @@ get_pipelinerun_result() {
         -o jsonpath="{.status.results[?(@.name=='${result_name}')].value}"
 }
 
+# --- SBOM Verification Helpers ---
+# These helpers validate Atlas SBOM URLs in Release status.artifacts.sboms
+
+# Verify a single Atlas/Trustify SBOM URL has the required path and a valid UUID.
+# The hostname is not fixed: the release may upload to staging Atlas or a
+# cluster-configured Trustify endpoint.
+# Arguments: $1=url
+# Returns: 0 if valid, 1 otherwise
+verify_atlas_url() {
+    local url="${1}"
+    # Ignore query/fragment so /sboms/urn:uuid:<UUID> is only accepted in the path
+    local url_path="${url%%#*}"
+    url_path="${url_path%%\?*}"
+    local host_re='^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$'
+    local ipv4_re='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+    local uuid_re='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+    local path_re="^(/[^[:space:]/?#]+)*/sboms/urn:uuid:${uuid_re}$"
+    local invalid_url="🔴 Atlas URL '${url}' is not an https URL with a valid host and path /sboms/urn:uuid:<UUID>"
+
+    if [[ ! "${url_path}" =~ ^https://([^/?#]+)(/.*)$ ]]; then
+        echo "${invalid_url}"
+        return 1
+    fi
+
+    local authority="${BASH_REMATCH[1]}"
+    local path="${BASH_REMATCH[2]}"
+    local host="${authority}"
+    local port=""
+
+    # Atlas and Trustify links are https://host[:port]/... with no userinfo
+    if [[ "${authority}" == *@* || -z "${authority}" ]]; then
+        echo "${invalid_url}"
+        return 1
+    fi
+
+    if [[ "${authority}" == *:* ]]; then
+        host="${authority%%:*}"
+        port="${authority#*:}"
+        # A second colon is not a numeric port (for example host:80:443)
+        if [[ -z "${host}" || -z "${port}" || "${port}" == *:* ]]; then
+            echo "${invalid_url}"
+            return 1
+        fi
+        if [[ ! "${port}" =~ ^[0-9]+$ ]] || (( ${#port} > 5 )) || (( 10#${port} < 1 || 10#${port} > 65535 )); then
+            echo "🔴 Atlas URL '${url}' has a nonnumeric or out-of-range port"
+            return 1
+        fi
+    fi
+
+    if [[ "${host}" =~ ${ipv4_re} ]]; then
+        local octet
+        for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+            if (( 10#${octet} > 255 )); then
+                echo "${invalid_url}"
+                return 1
+            fi
+        done
+    elif [[ ! "${host}" =~ ${host_re} ]]; then
+        echo "${invalid_url}"
+        return 1
+    fi
+
+    if [[ ! "${path}" =~ ${path_re} ]]; then
+        echo "${invalid_url}"
+        return 1
+    fi
+
+    return 0
+}
+
+# Verify SBOM structure in Release status.artifacts.sboms
+# Arguments:
+#   $1: sboms_json - the JSON object from .status.artifacts.sboms
+#   $2: expected_product_count - expected number of product SBOMs (default: 1)
+#   $3: expected_component_count - expected number of component SBOMs (default: 1)
+# Increments global $failures variable on errors
+# Sets RUN_TEST_FAILURE_MESSAGE when unset so e2e results capture the SBOM failure
+verify_sboms() {
+    local sboms_json="${1}"
+    local expected_product_count="${2:-1}"
+    local expected_component_count="${3:-1}"
+    local any_failures=0
+    local sbom_failure_messages=()
+    local failure_message=""
+
+    # Verify product SBOMs - require array with valid string URLs
+    if ! jq -e '.product | type == "array"' <<< "${sboms_json}" >/dev/null 2>&1; then
+        failure_message="sboms.product is not an array or is missing"
+        echo "🔴 ${failure_message}"
+        sbom_failure_messages+=("${failure_message}")
+        any_failures=1
+    else
+        local product_count
+        product_count="$(jq -r '.product | length' <<< "${sboms_json}")"
+
+        if [ "${product_count}" -eq "${expected_product_count}" ]; then
+            echo "✅️ Found expected number of product SBOMs: ${product_count}"
+            local idx
+            for ((idx=0; idx<product_count; idx++)); do
+                local atlas_url
+                atlas_url="$(jq -r --argjson i "${idx}" '.product[$i] // empty' <<< "${sboms_json}")"
+                if [ -z "${atlas_url}" ] || [ "${atlas_url}" = "null" ]; then
+                    failure_message="Product SBOM entry ${idx} is null or empty"
+                    echo "🔴 ${failure_message}"
+                    sbom_failure_messages+=("${failure_message}")
+                    any_failures=1
+                elif verify_atlas_url "${atlas_url}"; then
+                    echo "✅️ Valid product SBOM Atlas URL: ${atlas_url}"
+                else
+                    failure_message="Invalid product SBOM Atlas URL: ${atlas_url}"
+                    sbom_failure_messages+=("${failure_message}")
+                    any_failures=1
+                fi
+            done
+        else
+            failure_message="Incorrect number of product SBOMs. Expected ${expected_product_count}, found: ${product_count}"
+            echo "🔴 ${failure_message}"
+            sbom_failure_messages+=("${failure_message}")
+            any_failures=1
+        fi
+    fi
+
+    # Verify component SBOMs - require array with valid string URLs
+    if ! jq -e '.component | type == "array"' <<< "${sboms_json}" >/dev/null 2>&1; then
+        failure_message="sboms.component is not an array or is missing"
+        echo "🔴 ${failure_message}"
+        sbom_failure_messages+=("${failure_message}")
+        any_failures=1
+    else
+        local component_count
+        component_count="$(jq -r '.component | length' <<< "${sboms_json}")"
+
+        if [ "${component_count}" -eq "${expected_component_count}" ]; then
+            echo "✅️ Found expected number of component SBOMs: ${component_count}"
+            local idx
+            for ((idx=0; idx<component_count; idx++)); do
+                local atlas_url
+                atlas_url="$(jq -r --argjson i "${idx}" '.component[$i] // empty' <<< "${sboms_json}")"
+                if [ -z "${atlas_url}" ] || [ "${atlas_url}" = "null" ]; then
+                    failure_message="Component SBOM entry ${idx} is null or empty"
+                    echo "🔴 ${failure_message}"
+                    sbom_failure_messages+=("${failure_message}")
+                    any_failures=1
+                elif verify_atlas_url "${atlas_url}"; then
+                    echo "✅️ Valid component SBOM Atlas URL: ${atlas_url}"
+                else
+                    failure_message="Invalid component SBOM Atlas URL: ${atlas_url}"
+                    sbom_failure_messages+=("${failure_message}")
+                    any_failures=1
+                fi
+            done
+        else
+            failure_message="Incorrect number of component SBOMs. Expected ${expected_component_count}, found: ${component_count}"
+            echo "🔴 ${failure_message}"
+            sbom_failure_messages+=("${failure_message}")
+            any_failures=1
+        fi
+    fi
+
+    if [ "${any_failures}" -eq 1 ]; then
+        if [ -z "${RUN_TEST_FAILURE_MESSAGE:-}" ] && [ "${#sbom_failure_messages[@]}" -gt 0 ]; then
+            RUN_TEST_FAILURE_MESSAGE=$(printf '%s; ' "${sbom_failure_messages[@]}")
+            RUN_TEST_FAILURE_MESSAGE=${RUN_TEST_FAILURE_MESSAGE%; }
+        fi
+        failures=$((failures+1))
+    fi
+}
+
 # Function to verify Release contents
 verify_release_contents() {
     echo "📝 Note: Test Suite may implement ${FUNCNAME[0]}" \
@@ -1436,10 +1604,11 @@ handle_test_failure() {
     return 1
 }
 
-wait_for_multi_component_snapshot() {
+wait_for_components_snapshot() {
     local application_name="${1:-${application_name}}"
+    local expected_count="${2:-2}"
 
-    echo "📸 Looking for multi-component snapshot..." >&2
+    echo "📸 Looking for a push triggered snapshot with at least ${expected_count} component(s)..." >&2
     echo "🔍 DEBUG: Search context - namespace: ${tenant_namespace}, application: ${application_name}" >&2
 
     local max_attempts=24
@@ -1447,11 +1616,11 @@ wait_for_multi_component_snapshot() {
     local snapshot_name=""
 
     while [ $attempt -le $max_attempts ] && [ -z "$snapshot_name" ]; do
-        echo "🔍 DEBUG: Multi-component snapshot search attempt ${attempt}/${max_attempts}" >&2
+        echo "🔍 DEBUG: Snapshot search attempt ${attempt}/${max_attempts}" >&2
 
         local all_snapshots=""
         if ! all_snapshots=$(kubectl get snapshots -n "$tenant_namespace" \
-            -l "appstudio.openshift.io/application=${application_name}" \
+            -l "appstudio.openshift.io/application=${application_name}, pac.test.appstudio.openshift.io/event-type=push" \
             --sort-by=.metadata.creationTimestamp \
             -o json 2>/dev/null) || [ -z "$all_snapshots" ]; then
             echo "🔍 DEBUG: Failed to retrieve snapshots or no snapshots found" >&2
@@ -1467,18 +1636,18 @@ wait_for_multi_component_snapshot() {
         echo "$all_snapshots" | jq -r \
             '.items[] | "  - \(.metadata.name): \(.spec.components | length) components (\(.spec.components | map(.name // "unknown") | join(", ")))"' >&2
 
-        snapshot_name=$(echo "$all_snapshots" | jq -r \
-            '.items[] | select(.spec.components | length > 1) | .metadata.name' | tail -1)
+        snapshot_name=$(echo "$all_snapshots" | jq -r --argjson expected "${expected_count}" \
+            '.items[] | select((.spec.components | length) >= $expected) | .metadata.name' | tail -1)
 
         if [ -n "$snapshot_name" ]; then
-            echo "🔍 DEBUG: Found multi-component snapshot: $snapshot_name" >&2
+            echo "🔍 DEBUG: Found matching snapshot: $snapshot_name" >&2
             local snapshot_details
             snapshot_details=$(echo "$all_snapshots" | jq -r --arg name "$snapshot_name" '.items[] | select(.metadata.name == $name)')
             echo "$snapshot_details" | jq -r '"  - Created: \(.metadata.creationTimestamp)"' >&2
             echo "$snapshot_details" | jq -r '"  - Components: \(.spec.components | map(.name) | join(", "))"' >&2
             break
         else
-            echo "🔍 DEBUG: No multi-component snapshot found yet (need > 1 component)" >&2
+            echo "🔍 DEBUG: No matching push triggered snapshot found yet (need >= ${expected_count} component(s))" >&2
             if [ $attempt -lt $max_attempts ]; then
                 echo "🔍 DEBUG: Waiting 30 seconds before retry..." >&2
                 sleep 30
@@ -1489,9 +1658,9 @@ wait_for_multi_component_snapshot() {
     done
 
     if [ -z "$snapshot_name" ]; then
-        echo "🔴 DEBUG: Failed to find multi-component snapshot after ${max_attempts} attempts (~$(( max_attempts * 30 / 60 )) minutes)" >&2
+        echo "🔴 DEBUG: Failed to find a matching snapshot after ${max_attempts} attempts (~$(( max_attempts * 30 / 60 )) minutes)" >&2
         echo "🔴 DEBUG: This may indicate:" >&2
-        echo "    - Multi-component snapshots are not being created" >&2
+        echo "    - The expected snapshot is not being created" >&2
         echo "    - Snapshot creation is slower than expected" >&2
         echo "    - Component builds may have failed or not completed properly" >&2
     fi

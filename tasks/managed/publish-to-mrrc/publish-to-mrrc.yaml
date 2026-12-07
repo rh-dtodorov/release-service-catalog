@@ -74,6 +74,8 @@ spec:
       description: the secret name for ca files for radas signing
       type: string
   results:
+    - name: retry-safety
+      description: JSON retry-safety report for the merged registry push
     - name: sourceDataArtifact
       type: string
       description: Produced trusted data artifact
@@ -142,14 +144,17 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: prepare-repo
-      image: quay.io/konflux-ci/release-service-utils@sha256:f5e7b305ba8e30dc066c24025c98287952ba98023f37512c7539cfd5330c8b77
+      image: quay.io/konflux-ci/release-service-utils@sha256:1ce2457923e826e961f45b3baf1f060145f15f07d476065b4342068ab6e67430
       computeResources:
         limits:
           memory: 256Mi
         requests:
           memory: 256Mi
           cpu: 150m
-      command: ["python3", "/home/scripts/python/tasks/managed/publish_to_mrrc_prepare_repo.py"]
+      command: ["python3"]
+      args:
+        - -m
+        - release_service_utils.tasks.managed.publish_to_mrrc_prepare_repo
       env:
         - name: DATA_DIR
           value: "$(params.dataDir)"
@@ -294,15 +299,20 @@ spec:
         - name: mrrc-workdir
           mountPath: "/var/workdir/mrrc"
     - name: push-merged-maven-repo-to-registry
-      image: quay.io/konflux-ci/release-service-utils@sha256:f5e7b305ba8e30dc066c24025c98287952ba98023f37512c7539cfd5330c8b77
+      image: quay.io/konflux-ci/release-service-utils@sha256:1ce2457923e826e961f45b3baf1f060145f15f07d476065b4342068ab6e67430
       computeResources:
         limits:
           memory: 1Gi
         requests:
           memory: 1Gi
           cpu: 250m
-      command: ["python3", "/home/scripts/python/tasks/managed/publish_to_mrrc_push_merged.py"]
+      command: ["python3"]
+      args:
+        - -m
+        - release_service_utils.tasks.managed.publish_to_mrrc_push_merged
       env:
+        - name: RESULT_RETRY_SAFETY
+          value: "$(results.retry-safety.path)"
         - name: WORK_DIR
           value: "/var/workdir/mrrc"
         - name: RESULT_IMAGE_DIGEST

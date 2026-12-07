@@ -149,6 +149,28 @@ else
     exit 1
 fi
 
+# Apply PTSV_* overrides from PIPELINE_TEST_SUITE_VARS (typically supplied by an
+# IntegrationTestScenario). Only PTSV_* keys are allowed from the JSON object.
+apply_ptsv_overrides() {
+    if [[ -n "${PIPELINE_TEST_SUITE_VARS:-}" ]] && jq -e . >/dev/null 2>&1 <<<"${PIPELINE_TEST_SUITE_VARS}"; then
+        source <(
+            jq -r 'to_entries[]
+                   | select(.key | startswith("PTSV_"))
+                   | "export \(.key)=\(.value|@sh)"' <<<"${PIPELINE_TEST_SUITE_VARS}"
+        )
+    fi
+}
+
+PTSV_BUILD_PIPELINE=""
+PTSV_BUILD_PIPELINE_BUNDLE="latest"
+if [ -z "$PTSV_COMPONENTS" ]; then
+    PTSV_COMPONENTS="component"
+fi
+
+# Apply the overrides BEFORE sourcing test.sh so suites that read PTSV_* at source
+# time (e.g. fbc-release scenario/component selection) see the override.
+apply_ptsv_overrides
+
 # Source test script (ensure this file exists and is correctly populated)
 if [ -f "${SUITE_DIR}/test.sh" ]; then
     . "${SUITE_DIR}/test.sh"
@@ -157,19 +179,17 @@ else
     exit 1
 fi
 
-PTSV_BUILD_PIPELINE=""
-PTSV_BUILD_PIPELINE_BUNDLE="latest"
-if [ -z "$PTSV_COMPONENTS" ]; then
-    PTSV_COMPONENTS="component"
-fi
+# Re-apply AFTER sourcing so an ITS-supplied PTSV_* still wins over any
+# unconditional assignment a suite's test.sh makes at source time.
+apply_ptsv_overrides
 
-if [[ -n "${PIPELINE_TEST_SUITE_VARS:-}" ]] && jq -e . >/dev/null 2>&1 <<<"${PIPELINE_TEST_SUITE_VARS}"; then
-    # Only allow PTSV_* keys from the JSON object
-    source <(
-        jq -r 'to_entries[]
-               | select(.key | startswith("PTSV_"))
-               | "export \(.key)=\(.value|@sh)"' <<<"${PIPELINE_TEST_SUITE_VARS}"
-    )
+# Let a suite re-derive its component selection AFTER the override. A suite that
+# computes PTSV_COMPONENTS from other inputs (e.g. fbc-release derives it from the
+# selected scenarios) must stay authoritative over an ITS-supplied PTSV_COMPONENTS,
+# otherwise the re-applied override above could leave PTSV_COMPONENTS inconsistent
+# with the enabled scenarios. No-op for suites without this hook.
+if type select_components_for_matrix &>/dev/null; then
+    select_components_for_matrix
 fi
 
 # If custom pipeline is specified, set annotation variable for later use in component patching.
@@ -193,6 +213,27 @@ reset_failure_context() {
     DETECTED_PLR_URL=""
 }
 
+run_test_metadata_key() {
+    local metadata_key="${RUN_TEST_METADATA_KEY:-${suite}}"
+    local metadata_vars metadata_hash
+
+    # Distinguish ITS variants that reuse the same suite but carry different vars.
+    if [ -n "${RUN_TEST_METADATA_KEY:-}" ]; then
+        printf '%s' "${metadata_key}"
+        return 0
+    fi
+
+    if [[ -n "${PIPELINE_TEST_SUITE_VARS:-}" ]] && jq -e . >/dev/null 2>&1 <<<"${PIPELINE_TEST_SUITE_VARS}"; then
+        metadata_vars="$(jq -cS . <<<"${PIPELINE_TEST_SUITE_VARS}")"
+        if [ "${metadata_vars}" != "{}" ] && [ "${metadata_vars}" != "null" ]; then
+            metadata_hash="$(printf '%s' "${metadata_vars}" | sha256sum | cut -d' ' -f1)"
+            metadata_key="${suite}:${metadata_hash}"
+        fi
+    fi
+
+    printf '%s' "${metadata_key}"
+}
+
 set_current_step() {
     CURRENT_STAGE="$1"
     CURRENT_TASK="$2"
@@ -207,7 +248,7 @@ current_task_failure_label() {
         patch_components_source|patch_components_source_before_merge)
             echo "component source setup"
             ;;
-        setup_namespaces|create_kubernetes_resources|post_create_kubernetes_resources)
+        setup_namespaces|pre_create_kubernetes_resources|create_kubernetes_resources|post_create_kubernetes_resources)
             echo "release test setup"
             ;;
         cleanup_old_resources)
@@ -248,12 +289,14 @@ write_run_test_metadata() {
     local result="$1"
 
     jq -nc \
+        --arg its_key "$(run_test_metadata_key)" \
         --arg its_name "${suite}" \
         --arg result "${result}" \
         --arg failure_label "${DETECTED_TASK}" \
         --arg details_url "${DETECTED_PLR_URL}" \
         --arg details_text "${DETECTED_MESSAGE}" \
         '{
+            its_key: $its_key,
             its_name: $its_name,
             result: $result,
             failure_label: $failure_label,
@@ -678,6 +721,13 @@ set_current_step "setup" "setup_namespaces"
 setup_namespaces # Ensures correct context before resource creation
 set_current_step "setup" "cleanup_old_resources"
 cleanup_old_resources "${originating_tool}"
+
+# Call pre_create_kubernetes_resources hook if defined (for test-specific setup)
+if type pre_create_kubernetes_resources &>/dev/null; then
+    set_current_step "setup" "pre_create_kubernetes_resources"
+    pre_create_kubernetes_resources
+fi
+
 set_current_step "setup" "create_kubernetes_resources"
 create_kubernetes_resources # tmpDir is set here
 

@@ -16,7 +16,9 @@ spec:
     - Transforms RPM metadata into purls for advisory matching
     - Triggers an internal task via InternalRequest to check advisories
     - Validates Pulp digests for RPMs in advisories (rebuild detection)
-    - Writes the RPMs that still need publishing under `.components[].rpmsToPublish`
+    - Keeps all RPMs for each component with at least one RPM missing from advisories
+    - When signedPulpDomain is set, stops before signing if any retained RPM is already in signed Pulp
+      (including partial releases, which need a separate resume path)
     - Removes components with an empty `.rpmsToPublish` list
     - Overwrites the snapshot file in-place
   params:
@@ -32,6 +34,12 @@ spec:
     - name: PULP_DOMAIN
       type: string
       description: The domain to use for Pulp operations
+    - name: signedPulpDomain
+      type: string
+      description: >-
+        When set, stop if an RPM in a component needing an advisory already exists in this signed Pulp domain.
+        Check both published and latest repository versions before a new release attempt can re-sign the RPM
+      default: ""
     - name: PULP_SECRET_NAME
       type: string
       description: >-
@@ -164,13 +172,13 @@ spec:
         - name: sourceDataArtifact
           value: $(params.sourceDataArtifact)
     - name: filter
-      image: quay.io/konflux-ci/release-service-utils@sha256:e30436d3473f792353ba75724328c9b2f3b7c482e234ab6e7b8a46a5e3ef52ff
+      image: quay.io/konflux-ci/release-service-utils@sha256:f6ad878283f200530979c12b41b9a24a16b28f16d197dcc0c7b0da97a54111bb
       computeResources:
         limits:
-          memory: 768Mi
+          memory: 1Gi
         requests:
-          memory: 768Mi
-          cpu: 450m
+          memory: 1Gi
+          cpu: 500m
       volumeMounts:
         - name: pulp-secret-name-vol
           mountPath: "/etc/secrets"
@@ -185,6 +193,8 @@ spec:
           value: "/etc/secrets/cli.toml"
         - name: PULP_DOMAIN
           value: "$(params.PULP_DOMAIN)"
+        - name: SIGNED_PULP_DOMAIN
+          value: "$(params.signedPulpDomain)"
         - name: DEFAULT_EXCLUDES
           value: "$(params.DEFAULT_EXCLUDES)"
         - name: DEFAULT_ARCHITECTURES
@@ -209,7 +219,7 @@ spec:
           value: "$(results.latest_advisory_url.path)"
         - name: RESULT_LATEST_ADVISORY_INTERNAL_URL
           value: "$(results.latest_advisory_internal_url.path)"
-      command: ["python3", "-m", "filter_already_released_advisory_rpms"]
+      command: ["python3", "-m", "release_service_utils.tasks.managed.filter_already_released_advisory_rpms"]
     - name: create-trusted-artifact
       computeResources:
         limits:

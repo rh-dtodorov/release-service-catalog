@@ -95,8 +95,7 @@ spec:
 
   steps:
     - name: update-fbc-catalog
-      image: >-
-        quay.io/konflux-ci/release-service-utils@sha256:2ae61d5886887b230860934bfc7719453e44bc8882fab5ad84a483a720c5763d
+      image: quay.io/konflux-ci/release-service-utils@sha256:9db766526d3f463a994fb6323f5f6b32f5f4ccc83fa2194d3cbd34a2a01f5e74
       computeResources:
         limits:
           memory: 512Mi
@@ -125,8 +124,9 @@ spec:
           value: $(results.exitCode.path)
       command: ["python3"]
       args:
-        - "-u"
-        - "/home/scripts/python/tasks/internal/update_fbc_catalog.py"
+        - -u
+        - -m
+        - release_service_utils.tasks.internal.update_fbc_catalog
         - "--fbc-fragments"
         - "$(params.fbcFragments)"
         - "--from-index"

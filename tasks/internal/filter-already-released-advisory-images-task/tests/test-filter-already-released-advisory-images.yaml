@@ -39,7 +39,7 @@ spec:
             type: string
         steps:
           - name: validate
-            image: quay.io/konflux-ci/release-service-utils@sha256:48323c256efcb3c318762cb66b3a9cabd827a0bef2485cb91e8c7aed7d1fb1f0
+            image: quay.io/konflux-ci/release-service-utils@sha256:8b308f11fda48b7d3e8065c6e23d23c623d8888d1a7d9b389b69552fea217d7c
             script: |
               #!/usr/bin/env bash
               set -eux

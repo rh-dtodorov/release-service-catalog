@@ -25,8 +25,47 @@ declare -gA GLOBAL_TEST_MATRIX=(
     ["multi-optin"]="disabled"
     ["multi-happy"]="disabled"
     ["multi-staged"]="disabled"
-    # ["multi-prega"]="disabled"   # this test incurs additional IIB requests for no value
-    # ["multi-hotfix"]="disabled"  # this test incurs additional IIB requests for no value
+)
+
+# Map each scenario to the component var-names it needs. Only the components of
+# enabled scenarios are built (see select_components_for_matrix), so a disabled
+# scenario never creates its repos/Component CRs and never pollutes another
+# scenario's application with extra components.
+declare -gA SCENARIO_COMPONENTS=(
+    ["single-happy"]="happy_component"
+    ["single-staged"]="component"
+    ["single-prega"]="component"
+    ["single-hotfix"]="component"
+    ["single-optin"]="optin_component"
+    ["multi-happy"]="multi_happy_component_1 multi_happy_component_2"
+    ["multi-staged"]="multi_staged_component_1 multi_staged_component_2"
+    ["multi-optin"]="optin_component_1 optin_component_2"
+)
+
+# Map each release-mode group to its scenarios. A caller (an ITS, or the periodic
+# pipeline) can select a whole group with PTSV_FBC_SCENARIO_GROUP instead of
+# listing scenarios, so the group definition lives in one place (here) rather
+# than being duplicated across callers/repos.
+declare -gA FBC_SCENARIO_GROUPS=(
+    ["happy"]="single-happy multi-happy"
+    ["optin"]="single-optin multi-optin"
+    ["staged"]="single-staged multi-staged"
+    ["prega-hotfix"]="single-prega single-hotfix"
+)
+
+# Map each component var-name to its tenant resource file (names are not 1:1, so
+# this mapping is explicit). Used by filter_tenant_kustomization to drop the
+# Component CRs of components not selected for this run.
+declare -gA COMPONENT_FILES=(
+    ["component"]="component.yaml"
+    ["happy_component"]="happy-component.yaml"
+    ["multi_happy_component_1"]="multi-happy-component-1.yaml"
+    ["multi_happy_component_2"]="multi-happy-component-2.yaml"
+    ["multi_staged_component_1"]="multi-staged-component-1.yaml"
+    ["multi_staged_component_2"]="multi-staged-component-2.yaml"
+    ["optin_component"]="optin-component.yaml"
+    ["optin_component_1"]="multi-optin-component-1.yaml"
+    ["optin_component_2"]="multi-optin-component-2.yaml"
 )
 
 # Global tracking for releases to verify
@@ -50,86 +89,186 @@ show_enabled_scenarios(){
 
 # --- GitHub API Integration (Works within existing pipeline) ---
 
-# Use GitHub API to detect changed task names (PR_NUMBER and GITHUB_TOKEN available)
+# Use GitHub API to detect changed task and pipeline directories
+# (PR_NUMBER and GITHUB_TOKEN available). Logs go to stderr so the
+# returned value is only the comma-separated path prefixes.
 get_changed_files() {
     if [[ -n "${PR_NUMBER:-}" ]] && [[ -n "${GITHUB_TOKEN:-}" ]]; then
-        echo "🔍 Detecting changed task directories from PR #${PR_NUMBER}..."
+        echo "🔍 Detecting changed task/pipeline directories from PR #${PR_NUMBER}..." >&2
         curl -s -H "Authorization: token ${GITHUB_TOKEN}" \
             "https://api.github.com/repos/konflux-ci/release-service-catalog/pulls/${PR_NUMBER}/files?per_page=100" | \
             jq -r '.[].filename' | \
-            grep '^tasks/' | \
+            grep -E '^(tasks|pipelines)/' | \
             cut -d'/' -f1-3 | \
             sort -u | \
-            tr '\n' ','
+            tr '\n' ',' || true
     else
-        echo "⚠️  No PR context available, using full test matrix"
+        echo "⚠️  No PR context available, using full test matrix" >&2
         echo ""
     fi
 }
 
-# Dynamic test matrix configuration based on changed files
-configure_test_matrix() {
-    local changed_files=$(get_changed_files)
-    
-    echo "🔍 Changed task directories: $changed_files"
-    
-    # Initialize test matrix with all tests disabled by default
+_reset_fbc_test_matrix() {
     GLOBAL_TEST_MATRIX=(
         ["single-happy"]="disabled"
-        ["single-staged"]="disabled" 
+        ["single-staged"]="disabled"
         ["single-prega"]="disabled"
         ["single-hotfix"]="disabled"
         ["single-optin"]="disabled"
         ["multi-happy"]="disabled"
         ["multi-staged"]="disabled"
-        # ["multi-prega"]="disabled"   # this test incurs additional IIB requests for no value
-        # ["multi-hotfix"]="disabled"  # this test incurs additional IIB requests for no value
+        ["multi-optin"]="disabled"
     )
-    
-    local tests_enabled=false
-    
-    # Enable specific tests based on detected task directory patterns
-    # Note: This logic only applies when the unified fbc test suite is triggered
-    # The existing pipeline selection logic in find_release_pipelines_from_pr.sh determines
-    # when to run fbc tests (currently both fbc-release and fbc-release-multi-component)
-    
-    # These conditions are additive - multiple patterns can match and enable their respective tests
-    
+}
+
+_print_final_test_matrix() {
+    echo "📋 Final test matrix:"
+    local key
+    for key in "${!GLOBAL_TEST_MATRIX[@]}"; do
+        echo "  $key: ${GLOBAL_TEST_MATRIX[$key]}"
+    done
+}
+
+# Enable scenarios from changed task/pipeline prefixes. Sets tests_enabled=true
+# when any pattern matches. Does not apply the unmatched fallback.
+_enable_scenarios_from_changed_files() {
+    local changed_files=$1
+
+    # Note: Layer 1 (find_release_pipelines_from_pr.sh) still decides whether
+    # the fbc-release suite runs at all. This only scopes scenarios inside it.
     if [[ "$changed_files" =~ tasks/managed/direct-sign-index-image ]] || \
        [[ "$changed_files" =~ tasks/managed/rh-sign-image-cosign ]]; then
         echo "🎯 Detected signing task changes - enabling core scenarios"
         GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
-        GLOBAL_TEST_MATRIX["single-hotfix"]="enabled"
-        GLOBAL_TEST_MATRIX["single-optin"]="enabled"
         tests_enabled=true
-
         show_enabled_scenarios "Signing changes enabled" GLOBAL_TEST_MATRIX
     fi
-    
+
     if [[ "$changed_files" =~ pipelines/managed/fbc-release ]] || \
        [[ "$changed_files" =~ tasks/managed/prepare-fbc-parameters ]] || \
+       [[ "$changed_files" =~ tasks/managed/prepare-fbc-snapshot ]] || \
+       [[ "$changed_files" =~ tasks/managed/filter-published-fbc-images ]] || \
        [[ "$changed_files" =~ tasks/managed/add-fbc-contribution ]] || \
        [[ "$changed_files" =~ tasks/internal/check-fbc-opt-in ]] || \
        [[ "$changed_files" =~ tasks/internal/update-fbc-catalog-task ]] || \
        [[ "$changed_files" =~ pipelines/internal/check-fbc-opt-in ]] || \
        [[ "$changed_files" =~ pipelines/internal/update-fbc-catalog ]] || \
        [[ "$changed_files" =~ pipelines/internal/publish-index-image-pipeline ]]; then
-        echo "🎯 Detected batching/publishing pipeline changes - enabling multi-component focused tests"
+        echo "🎯 Detected batching/publishing pipeline changes"
         GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
-        GLOBAL_TEST_MATRIX["single-hotfix"]="enabled"
         GLOBAL_TEST_MATRIX["single-optin"]="enabled"
-        GLOBAL_TEST_MATRIX["multi-happy"]="enabled"
-        GLOBAL_TEST_MATRIX["multi-staged"]="enabled"
         GLOBAL_TEST_MATRIX["multi-optin"]="enabled"
         tests_enabled=true
-
         show_enabled_scenarios "Batching changes enabled" GLOBAL_TEST_MATRIX
     fi
-    
+}
+
+_enable_requested_scenarios() {
+    local requested=$1
+    local scenario _enabled_any=false
+    for scenario in ${requested//,/ }; do
+        if [ -n "${GLOBAL_TEST_MATRIX[$scenario]+x}" ]; then
+            GLOBAL_TEST_MATRIX["$scenario"]="enabled"
+            _enabled_any=true
+        else
+            echo "⚠️  Unknown scenario in PTSV_FBC_SCENARIOS: '${scenario}' (ignored)"
+        fi
+    done
+    if [ "${_enabled_any}" = false ]; then
+        echo "🔴 ERROR: PTSV_FBC_SCENARIOS='${requested}' enabled no known scenarios" >&2
+        exit 1
+    fi
+}
+
+_any_scenario_enabled() {
+    local scenario
+    for scenario in "${!GLOBAL_TEST_MATRIX[@]}"; do
+        if [ "${GLOBAL_TEST_MATRIX[$scenario]}" = "enabled" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Dynamic test matrix configuration based on changed files
+configure_test_matrix() {
+    local changed_files
+    changed_files=$(get_changed_files)
+
+    echo "🔍 Changed task/pipeline directories: $changed_files"
+
+    _reset_fbc_test_matrix
+    local tests_enabled=false
+
+    # Group selector: PTSV_FBC_SCENARIO_GROUP (space/comma list of group names from
+    # FBC_SCENARIO_GROUPS) expands into PTSV_FBC_SCENARIOS, so a caller can pick a
+    # whole group by name. Takes precedence over an explicit PTSV_FBC_SCENARIOS.
+    if [ -n "${PTSV_FBC_SCENARIO_GROUP:-}" ]; then
+        local _group _group_scenarios=""
+        for _group in ${PTSV_FBC_SCENARIO_GROUP//,/ }; do
+            if [ -n "${FBC_SCENARIO_GROUPS[$_group]+x}" ]; then
+                _group_scenarios+=" ${FBC_SCENARIO_GROUPS[$_group]}"
+            else
+                echo "⚠️  Unknown scenario group in PTSV_FBC_SCENARIO_GROUP: '${_group}' (ignored)"
+            fi
+        done
+        PTSV_FBC_SCENARIOS="${_group_scenarios# }"
+        # Fail loudly rather than fall through to change-detection: a requested
+        # grouped check with no valid group is a misconfiguration, not a reason to
+        # silently run a different (change-detection) set and pass green.
+        if [ -z "${PTSV_FBC_SCENARIOS}" ]; then
+            echo "🔴 ERROR: PTSV_FBC_SCENARIO_GROUP='${PTSV_FBC_SCENARIO_GROUP}' resolved to no valid scenario groups" >&2
+            exit 1
+        fi
+        echo "🎯 PTSV_FBC_SCENARIO_GROUP=${PTSV_FBC_SCENARIO_GROUP} -> scenarios: ${PTSV_FBC_SCENARIOS}"
+    fi
+
+    # Explicit override: PTSV_FBC_SCENARIOS is the upper bound (test.env, ITS
+    # PIPELINE_TEST_SUITE_VARS, or a group expansion). On a PR, intersect with
+    # change-detection so grouped checks skip when none of their scenarios are
+    # required. Periodic/local runs (no changed files) keep the requested set.
+    if [ -n "${PTSV_FBC_SCENARIOS:-}" ]; then
+        echo "🎯 PTSV_FBC_SCENARIOS set - requested: ${PTSV_FBC_SCENARIOS}"
+        local requested="${PTSV_FBC_SCENARIOS}"
+        _enable_requested_scenarios "${requested}"
+
+        if [ -n "${changed_files}" ]; then
+            _reset_fbc_test_matrix
+            tests_enabled=false
+            _enable_scenarios_from_changed_files "${changed_files}"
+            if [ "$tests_enabled" = true ]; then
+                local scenario
+                for scenario in "${!GLOBAL_TEST_MATRIX[@]}"; do
+                    if [ "${GLOBAL_TEST_MATRIX[$scenario]}" = "enabled" ]; then
+                        if [[ " ${requested//,/ } " != *" ${scenario} "* ]]; then
+                            GLOBAL_TEST_MATRIX["$scenario"]="disabled"
+                        fi
+                    fi
+                done
+                if ! _any_scenario_enabled; then
+                    echo "⏭️  Requested scenarios are not required for this PR; skipping"
+                    return 99
+                fi
+                show_enabled_scenarios "PR change-detection ∩ requested" GLOBAL_TEST_MATRIX
+            else
+                echo "🎯 No specific patterns detected - keeping requested scenarios"
+                _reset_fbc_test_matrix
+                _enable_requested_scenarios "${requested}"
+                show_enabled_scenarios "PTSV_FBC_SCENARIOS fallback" GLOBAL_TEST_MATRIX
+            fi
+        else
+            show_enabled_scenarios "PTSV_FBC_SCENARIOS enabled" GLOBAL_TEST_MATRIX
+        fi
+        _print_final_test_matrix
+        return 0
+    fi
+
+    _enable_scenarios_from_changed_files "${changed_files}"
+
     # If no specific patterns matched, enable all standard tests (fallback)
     # In this case, we are trusting that this test was executed for a reason.
     if [ "$tests_enabled" = false ]; then
@@ -137,19 +276,10 @@ configure_test_matrix() {
         GLOBAL_TEST_MATRIX["single-happy"]="enabled"
         GLOBAL_TEST_MATRIX["single-staged"]="enabled"
         GLOBAL_TEST_MATRIX["single-prega"]="enabled"
-        GLOBAL_TEST_MATRIX["single-hotfix"]="enabled"
-        GLOBAL_TEST_MATRIX["single-optin"]="enabled"
-        GLOBAL_TEST_MATRIX["multi-happy"]="enabled"
-        GLOBAL_TEST_MATRIX["multi-staged"]="enabled"
-        GLOBAL_TEST_MATRIX["multi-optin"]="enabled"
-
         show_enabled_scenarios "Enabled" GLOBAL_TEST_MATRIX
     fi
-    
-    echo "📋 Final test matrix:"
-    for key in "${!GLOBAL_TEST_MATRIX[@]}"; do
-        echo "  $key: ${GLOBAL_TEST_MATRIX[$key]}"
-    done
+
+    _print_final_test_matrix
 }
 
 # --- Snapshot Management ---
@@ -252,7 +382,7 @@ trigger_configured_releases() {
     else
         echo "🔧 Test matrix already configured, skipping configuration"
     fi
-    
+
     echo "🚀 Triggering releases based on optimized test matrix..."
     
     for test_key in "${!GLOBAL_TEST_MATRIX[@]}"; do
@@ -263,13 +393,25 @@ trigger_configured_releases() {
             local snapshot_name
             if [ "$mode" = "single" ]; then
                 if [ "$scenario" = "optin" ]; then
-                    snapshot_name=$(wait_for_single_component_snapshot $optin_application_name)
+                    snapshot_name=$(wait_for_single_component_snapshot "$optin_application_name")
+                elif [ "$scenario" = "happy" ]; then
+                    # happy uses overwrite_from_index, so it has its own component/
+                    # application/snapshot to avoid reusing the non-overwrite builds
+                    snapshot_name=$(wait_for_single_component_snapshot "$happy_application_name")
                 else
                     snapshot_name=$(wait_for_single_component_snapshot)
                 fi
             elif [ "$mode" = "multi" ]; then
                 if [ "$scenario" = "optin" ]; then
-                    snapshot_name=$(wait_for_multi_component_snapshot $multi_optin_application_name)
+                    snapshot_name=$(wait_for_multi_component_snapshot "$multi_optin_application_name")
+                elif [ "$scenario" = "happy" ]; then
+                    # happy uses overwrite_from_index, so it has its own
+                    # application/snapshot to avoid reusing multi-staged's builds
+                    snapshot_name=$(wait_for_multi_component_snapshot "$multi_happy_application_name")
+                elif [ "$scenario" = "staged" ]; then
+                    # multi-staged has its own isolated app/pair so single-staged
+                    # keeps `component` alone in the default application
+                    snapshot_name=$(wait_for_multi_component_snapshot "$multi_staged_application_name")
                 else
                     snapshot_name=$(wait_for_multi_component_snapshot)
                 fi
@@ -283,8 +425,11 @@ trigger_configured_releases() {
             # Create manual release
             local release_name="fbc-${mode}-${scenario}-${uuid}"
             local release_plan="fbc-release-${scenario}-rp-${uuid}"
-            if [ "$mode" = "multi" ] && [ "$scenario" = "optin" ]; then
-            	echo "⏭️ Multi Opt-In ReleasePlan chosen"
+            # multi-optin, multi-happy and multi-staged have isolated apps, so
+            # they use a dedicated multi-<scenario> ReleasePlan targeting that app
+            if [ "$mode" = "multi" ] && \
+               { [ "$scenario" = "optin" ] || [ "$scenario" = "happy" ] || [ "$scenario" = "staged" ]; }; then
+            	echo "⏭️ Multi ${scenario} ReleasePlan chosen"
             	local release_plan="fbc-release-${mode}-${scenario}-rp-${uuid}"
             fi
 
@@ -436,16 +581,20 @@ verify_multi_component_release() {
 
     local failures=0
     
-    # After deduplication, we expect 1 component per unique OCP version (target_index).
-    # Multiple fragments for the same target are batched and deduplicated.
+    # One release component per unique OCP version (target_index) after dedup.
+    # The non-opt-in multi pairs (multi-staged-1/2, multi-happy-1/2) build at
+    # two distinct OCP versions, so a correct multi release has >= 2 components
+    # (one per OCP group). A missing group would drop this below 2. (A future
+    # same-OCP batching scenario would yield 1 -- see the README coverage note --
+    # and would need this threshold revisited.)
     local component_count
     component_count=$(jq '.status.artifacts.components | length' <<< "${release_json}")
     echo "Checking component count..."
 
-    if [ "${component_count}" -ge 1 ]; then
-      echo "✅️ Found ${component_count} component(s) in release (1 per OCP version after dedup)"
+    if [ "${component_count}" -ge 2 ]; then
+      echo "✅️ Found ${component_count} component(s) in release (one per OCP group)"
     else
-      echo "🔴 Expected at least 1 component, found ${component_count}!"
+      echo "🔴 Expected >= 2 components (one per OCP group), found ${component_count}!"
       failures=$((failures+1))
     fi
 
@@ -532,10 +681,12 @@ verify_multi_component_release() {
           fi
         fi
 
-        # the upcoming checks are only required for multi optin components
-        # otherwise return earlier
-        if [  "$scenario" != "optin" ]; then
-            return $failures
+        # The skopeo BUILD_VERSION checks below are only needed for opt-in
+        # components. For non-opt-in, skip to the NEXT component -- using return
+        # here left later OCP groups (e.g. the second half of a multi pair)
+        # unvalidated.
+        if [ "$scenario" != "optin" ]; then
+            continue
         fi
 
         # generate the authentication config for skopeo
@@ -810,10 +961,159 @@ verify_release_contents() {
     fi
 }
 
-# Configure test matrix early for consistency (components always built as dual)
+# Configure test matrix early for consistency.
+# Returns 99 from configure_test_matrix when a grouped PR check is not
+# required; with run-test.sh's set -e that becomes a skipped ITS.
 configure_test_matrix_early() {
     echo "🔧 Configuring test matrix early for consistency..."
     configure_test_matrix
+}
+
+# Narrow PTSV_COMPONENTS to just the components used by the enabled scenarios.
+# This runs at source time (after the matrix is configured) and before run-test.sh
+# creates repos/Component CRs, so disabled scenarios never build their components
+# and never add extra components to a shared application. test.env sets the full
+# list as a default; this overrides it based on the matrix.
+select_components_for_matrix() {
+    local -A seen=()
+    local selected=()
+    local scenario comp
+    for scenario in "${!GLOBAL_TEST_MATRIX[@]}"; do
+        [ "${GLOBAL_TEST_MATRIX[$scenario]}" = "enabled" ] || continue
+        for comp in ${SCENARIO_COMPONENTS[$scenario]:-}; do
+            if [ -z "${seen[$comp]:-}" ]; then
+                seen[$comp]=1
+                selected+=("$comp")
+            fi
+        done
+    done
+    # Fallback keeps the suite functional if nothing matched.
+    if [ ${#selected[@]} -eq 0 ]; then
+        selected=("component")
+    fi
+    export PTSV_COMPONENTS="${selected[*]}"
+    echo "🔧 Components selected for enabled scenarios: ${PTSV_COMPONENTS}"
+}
+
+# Overrides the shared create_github_repositories (lib/test-functions.sh).
+# fbc-release runs as several grouped ITS at once, all with the same bot token,
+# so their repo creates/pushes hit GitHub concurrently and intermittently fail
+# server-side (create "Server Error", push "fatal error in commit_refs_rules").
+# Start after a random delay and retry each copy with jittered backoff. A copy
+# whose branch landed despite the error counts as done; otherwise re-running it
+# is safe, since copy-branch-to-repo-git.sh skips creating an existing repo.
+create_github_repositories() {
+    local max_attempts=5
+    local delay=$((RANDOM % 15))
+    echo "🔨 Creating repositories (waiting ${delay}s first so parallel fbc ITS don't start together)..."
+    sleep "${delay}"
+    for component in ${PTSV_COMPONENTS}; do
+        local _v="${component}_repo_name"
+        local _component_repo_name="${!_v}"
+        _v="${component}_branch"
+        local _component_branch="${!_v}"
+        _v="${component}_base_repo_name"
+        local _component_base_repo_name="${!_v}"
+        _v="${component}_base_branch"
+        local _component_base_branch="${!_v}"
+        local create_repo_output_file
+        local create_repo_status=0
+        local create_repo_message
+        local attempt
+
+        create_repo_output_file=$(mktemp)
+        for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+            echo "Creating component repository ${_component_repo_name} branch ${_component_branch} from ${_component_base_repo_name} branch ${_component_base_branch} (attempt ${attempt}/${max_attempts})"
+            if "${SUITE_DIR}/../scripts/copy-branch-to-repo-git.sh" \
+              "${_component_base_repo_name}" "${_component_base_branch}" \
+              "${_component_repo_name}" "${_component_branch}" 2>&1 | tee "${create_repo_output_file}"; then
+                create_repo_status=0
+                break
+            else
+                create_repo_status=${PIPESTATUS[0]}
+            fi
+            if git ls-remote --heads "https://${GITHUB_TOKEN}@github.com/${_component_repo_name}.git" \
+              "${_component_branch}" 2>/dev/null | grep -q .; then
+                echo "✅ Branch ${_component_branch} exists in ${_component_repo_name} despite the error"
+                create_repo_status=0
+                break
+            fi
+            if [ "${attempt}" -lt "${max_attempts}" ]; then
+                delay=$((attempt * 10 + RANDOM % 10))
+                echo "⚠️  Repository copy failed, retrying in ${delay}s..."
+                sleep "${delay}"
+            fi
+        done
+
+        if [ "${create_repo_status}" -ne 0 ]; then
+            create_repo_message=$(sed -n \
+                -e 's/^Error message: //p' \
+                -e 's/^🔴 error: //p' \
+                "${create_repo_output_file}" | tail -1)
+            if [ -n "${create_repo_message}" ]; then
+                export RUN_TEST_FAILURE_MESSAGE="${create_repo_message}"
+            fi
+            rm -f "${create_repo_output_file}"
+            return "${create_repo_status}"
+        fi
+        rm -f "${create_repo_output_file}"
+    done
+}
+
+# Hook called by run-test.sh before create_kubernetes_resources renders the
+# tenant Components. Replaces test.env's random OCP versions with versions on the
+# least-loaded IIB queues: each OCP_VER slot this run's enabled scenarios use gets
+# a different version, on its own queue where possible, weighted by how many IIB
+# requests the slot sends (one per scenario and component). Falls back to random
+# if the selection fails.
+pre_create_kubernetes_resources() {
+    local -a weights=(0 0 0 0 0 0)
+    local scenario comp selected
+    for scenario in "${!GLOBAL_TEST_MATRIX[@]}"; do
+        [ "${GLOBAL_TEST_MATRIX[$scenario]}" = "enabled" ] || continue
+        for comp in ${SCENARIO_COMPONENTS[$scenario]:-}; do
+            weights[${COMPONENT_OCP_SLOT[$comp]}]=$(( weights[${COMPONENT_OCP_SLOT[$comp]}] + 1 ))
+        done
+    done
+    if ! selected=$("${SUITE_DIR}/../scripts/select-least-loaded-ocp-versions.sh" \
+        "$(IFS=,; echo "${weights[*]}")" "${OCP_VERSIONS[@]}"); then
+        echo "⚠️  Could not select OCP versions by IIB load, keeping random: ${OCP_VER[*]}"
+        return 0
+    fi
+    readarray -t OCP_VER <<< "${selected}"
+    export_ocp_versions "${OCP_VER[@]}"
+    echo "🔧 OCP versions selected: ${OCP_VER[*]} (IIB requests per slot: ${weights[*]})"
+}
+
+# Hook called by create_kubernetes_resources (shared lib) after the tenant
+# resources are copied to tmpDir and before `kustomize build`. Removes the
+# Component files of components not in PTSV_COMPONENTS so only the enabled
+# scenarios' Component CRs are applied (and built). Edits the tmpDir copy only.
+filter_tenant_kustomization() {
+    local tenant_dir="$1"
+    local kfile="${tenant_dir}/kustomization.yaml"
+    [ -f "${kfile}" ] || return 0
+
+    # Files to keep = those of the selected components.
+    local -A keep=()
+    local comp file
+    for comp in ${PTSV_COMPONENTS}; do
+        file="${COMPONENT_FILES[$comp]:-}"
+        [ -n "${file}" ] && keep["${file}"]=1
+    done
+
+    # Drop any known Component file that is not kept.
+    local drop=()
+    for comp in "${!COMPONENT_FILES[@]}"; do
+        file="${COMPONENT_FILES[$comp]}"
+        [ -z "${keep[${file}]:-}" ] && drop+=("${file}")
+    done
+    [ ${#drop[@]} -eq 0 ] && return 0
+
+    local drop_json
+    drop_json=$(printf '%s\n' "${drop[@]}" | jq -R . | jq -sc .)
+    DROP_FILES="${drop_json}" yq -i '.resources -= env(DROP_FILES)' "${kfile}"
+    echo "🔧 Filtered tenant Component files; dropped: ${drop[*]}"
 }
 
 # Override wait_for_releases to use manual release creation
@@ -832,5 +1132,7 @@ wait_for_releases() {
     echo "🔍 DEBUG: trigger_configured_releases() completed successfully"
 }
 
-# Initialize test matrix immediately when this script is sourced
+# Initialize test matrix immediately when this script is sourced, then narrow
+# PTSV_COMPONENTS to only the components the enabled scenarios need.
 configure_test_matrix_early
+select_components_for_matrix
