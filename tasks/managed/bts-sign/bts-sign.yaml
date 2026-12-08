@@ -71,11 +71,11 @@ spec:
     - name: signingRepo
       type: string
       description: Repository containing the internal BTS pipeline and worker task
-      default: https://gitlab.cee.redhat.com/dtodorov/signing.git
+      default: https://gitlab.cee.redhat.com/signing/signing.git
     - name: signingRevision
       type: string
       description: Revision of the internal BTS pipeline and worker task
-      default: fad915a438348aeca8db8921cfd49b2bef5042c8
+      default: f250d4c865c3504da5ffb1f7dfa457232976ac22
     - name: trustedArtifactsDebug
       type: string
       description: Non-empty value enables Trusted Artifact debug logging

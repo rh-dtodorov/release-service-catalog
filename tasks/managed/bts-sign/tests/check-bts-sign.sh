@@ -348,7 +348,7 @@ yq -o=json "${TASK}" | jq -e '
   $caller.computeResources.limits.memory == "512Mi" and $caller.computeResources.requests.memory == "512Mi" and
   $defaults.requestTimeout == "2100" and $defaults.pipelineTimeout == "0h30m0s" and
   $defaults.taskTimeout == "0h25m0s" and ($defaults.signingRevision | test("^[a-f0-9]{40}$")) and
-  $defaults.signingRepo == "https://gitlab.cee.redhat.com/dtodorov/signing.git" and
+  $defaults.signingRepo == "https://gitlab.cee.redhat.com/signing/signing.git" and
   ([.spec.results[].name] == ["sourceDataArtifact"]) and
   $defaults.pushType == "import" and
   $env.PUSH_TYPE == "$(params.pushType)" and
