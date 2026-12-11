@@ -75,7 +75,7 @@ spec:
     - name: signingRevision
       type: string
       description: Revision of the internal BTS pipeline and worker task
-      default: 7da3dd9a440df928cf1cefc4cde0d3855f905606
+      default: 84231832bc1bbeb7d806d332ce2d11b8cec5b59c
     - name: trustedArtifactsDebug
       type: string
       description: Non-empty value enables Trusted Artifact debug logging
