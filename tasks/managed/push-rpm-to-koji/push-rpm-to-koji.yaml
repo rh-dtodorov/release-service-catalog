@@ -165,21 +165,41 @@ spec:
             koji --profile="$KOJI_PROFILE" "$@"
         }
 
-        is_sidetag() {
-            echo "Getting tag info and sidetag value for '$1':" > /dev/stderr
-            koji-cmd --noauth call --json-output getTag "$1" |
-              tee /dev/stderr |
-                jq -r '.extra.sidetag'
-        }
-
         get_dest_tag() {
             local dest_tag
-            dest_tag="$(koji-cmd --noauth call --json-output getBuildTarget "$1" | jq -r '.dest_tag_name')"
-            if [[ -z "${dest_tag}" || "${dest_tag}" == "null" ]]; then
+            if ! dest_tag="$(koji-cmd --noauth call --json-output getBuildTarget "$1" |
+                jq -er '.dest_tag_name | select(type == "string" and length > 0)')"; then
                 echo "ERROR: Failed to resolve build target '$1' to a destination tag." >&2
-                exit 1
+                return 1
             fi
             echo "${dest_tag}"
+        }
+
+        resolve_import_tag() {
+            local target="$1" draft="$2" tag tag_info
+            tag="$(get_dest_tag "$target")" || return 1
+            if [[ "$draft" == "true" ]]; then
+                if [[ "$tag" != *-draft ]]; then
+                    tag_info="$(koji-cmd --noauth call --json-output getTag "$tag")" || return 1
+                    if jq -e '.extra.sidetag == true' <<< "$tag_info" >/dev/null; then
+                        printf '%s\n' "$tag"
+                        return
+                    fi
+
+                    # Derive the draft target from the bundle target, not from its destination tag.
+                    target="${target%-candidate}"
+                    tag="$(get_dest_tag "${target%-draft}-draft")" || return 1
+                fi
+
+                if [[ "$tag" != *-draft ]] ||
+                    ! koji-cmd --noauth call --json-output getTag "$tag" |
+                        jq -e --arg tag "$tag" '.name == $tag' >/dev/null; then
+                    printf "ERROR: No valid draft destination tag for build target '%s' (resolved '%s').\n" \
+                        "$1" "$tag" >&2
+                    return 1
+                fi
+            fi
+            printf '%s\n' "$tag"
         }
 
         # Fetch the component list from data.pushOptions.components by default, if there is no such list
@@ -277,23 +297,15 @@ spec:
               exit 1
           fi
 
-          koji_tag="$(get_dest_tag "${koji_target}")"
-          # Make sure "-draft" suffix is added to the tag for draft imports,
-          # but avoid modifying sidetags.
-          if [[ "$draft" == "true" && "$koji_tag" != *-draft ]]; then
-            is_sidetag=$(is_sidetag "$koji_tag")
-            if [[ "$is_sidetag" == "false" ]]; then
-                koji_tag=${koji_tag%-candidate}-draft
-            fi
-          fi
-          KOJI_TAGS="$koji_tag $KOJI_TAGS"
+          koji_tag="$(resolve_import_tag "$koji_target" "$draft")"
+          component_tags="$koji_tag $KOJI_TAGS"
 
           build_name=$(jq -r '.build.name' cg_import.json)
 
           if [[ "$skip_import" == "true" ]]; then
-              printf "Tag existing build %s (ID %s) with tags %s ...\n" "$PACKAGE_NVR" "$build_id" "$KOJI_TAGS"
+              printf "Tag existing build %s (ID %s) with tags %s ...\n" "$PACKAGE_NVR" "$build_id" "$component_tags"
           else
-              printf "Import rpm %s with tags %s ...\n" "$PACKAGE_NVR" "$KOJI_TAGS"
+              printf "Import rpm %s with tags %s ...\n" "$PACKAGE_NVR" "$component_tags"
 
               # Reserve build ID and import build (as draft by default)
               build_version=$(jq -r '.build.version' cg_import.json)
@@ -324,7 +336,7 @@ spec:
               set -x
           fi
 
-          for tag in $KOJI_TAGS; do
+          for tag in $component_tags; do
               if ! koji-cmd list-pkgs --tag "$tag" --package "$build_name" >/dev/null 2>&1;  then
                   koji-cmd --force add-pkg "$tag" "$build_name" --owner "$USER_NAME"
               fi
