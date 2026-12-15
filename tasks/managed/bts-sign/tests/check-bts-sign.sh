@@ -45,6 +45,8 @@ write_requests() {
 run_caller() {
     rm -f "${WORK_DIR}/result" "${WORK_DIR}/request-args.json" "${WORK_DIR}/get-args.json"
     PUSH_TYPE="${PUSH_TYPE-import}" \
+    BTS_RECIPE_SOURCE="${BTS_RECIPE_SOURCE-rpa}" \
+    BTS_SOURCE_DATA_ARTIFACT_FILE="${WORK_DIR}/enriched-artifact" \
     DATA_FILE="${WORK_DIR}/data.json" \
     SNAPSHOT_FILE="${WORK_DIR}/snapshot.json" \
     RELEASE_FILE="${WORK_DIR}/release.json" \
@@ -73,7 +75,7 @@ run_caller() {
 }
 
 check_request_args() {
-    jq -e --arg artifact "${EXPECTED_ARTIFACT}" --arg allowed "$1" \
+    jq -e --arg artifact "${7:-${EXPECTED_ARTIFACT}}" --arg allowed "$1" \
       --arg requester "$2" --arg account "${3:-release-service-account}" \
       --arg principal "$4" --arg keytab "$5" --arg secret "$6" '. == [
         "--pipeline", "bts-sign",
@@ -261,6 +263,33 @@ PUSH_TYPE=sign-and-import expect_failure 'Stage import with a different bundle'
 [[ ! -f "${WORK_DIR}/request-args.json" ]]
 cp "${WORK_DIR}/sign-only-snapshot.json" "${WORK_DIR}/snapshot.json"
 
+# The bundled recipe reaches the worker via the new artifact, while RPA
+# equality checks still use the original, unmodified data.
+jq 'del(.signOptions.bts) | .signOptions.btsRecipeSource = "bundle"' \
+  "${WORK_DIR}/stage-import-data.json" > "${WORK_DIR}/bundle-data.json"
+cp "${WORK_DIR}/bundle-data.json" "${WORK_DIR}/data.json"
+jq '{spec: {data: .}}' "${WORK_DIR}/bundle-data.json" > "${WORK_DIR}/rpa.json"
+BTS_RECIPE_SOURCE=bundle PUSH_TYPE=sign-and-import expect_failure 'Bundle mode without enriched data'
+[[ ! -e "${WORK_DIR}/request-args.json" ]]
+ENRICHED_ARTIFACT='oci:quay.io/example/data@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+printf '%s' "${ENRICHED_ARTIFACT}" > "${WORK_DIR}/enriched-artifact"
+BTS_RECIPE_SOURCE=bundle PUSH_TYPE=sign-and-import run_caller
+[[ "$(<"${WORK_DIR}/result")" == "${RETURNED_ARTIFACT}" ]]
+check_request_args '["allowed-rpm","absent-rpm"]' test-author release-service-account \
+  check-principal@IPA.REDHAT.COM check-keytab check-keytab-secret "${ENRICHED_ARTIFACT}"
+cmp "${WORK_DIR}/data.json" "${WORK_DIR}/bundle-data.json"
+cmp "${WORK_DIR}/snapshot.json" "${WORK_DIR}/sign-only-snapshot.json"
+write_requests "$(jq -cn --arg value "${ENRICHED_ARTIFACT}" '$value')"
+BTS_RECIPE_SOURCE=bundle PUSH_TYPE=sign-and-import expect_failure 'Worker returned enriched input unchanged'
+write_requests "${RETURNED_JSON}"
+
+jq '.spec.data.signOptions |= del(.btsRecipeSource)' "${WORK_DIR}/rpa.json" > "${WORK_DIR}/unapproved-rpa.json"
+cp "${WORK_DIR}/unapproved-rpa.json" "${WORK_DIR}/rpa.json"
+BTS_RECIPE_SOURCE=bundle PUSH_TYPE=sign-and-import expect_failure 'Bundle mode missing from the RPA'
+[[ ! -e "${WORK_DIR}/request-args.json" ]]
+cp "${WORK_DIR}/stage-import-data.json" "${WORK_DIR}/data.json"
+jq '{spec: {data: .}}' "${WORK_DIR}/data.json" > "${WORK_DIR}/rpa.json"
+
 # A configured recipe cannot silently hand off the original bundle.
 write_requests "${ARTIFACT_JSON}"
 PUSH_TYPE=sign-and-import expect_failure 'Worker returned the input for stage import'
@@ -356,7 +385,17 @@ yq -o=json "${TASK}" | jq -e '
   $env.TASKRUN_UID == "$(context.taskRun.uid)" and
   $env.REQUEST_NAMESPACE == "$(context.taskRun.namespace)" and
   $env.OCI_STORAGE == "$(params.ociStorage)" and
-  $env.IMAGE_EXPIRES_AFTER == "$(params.ociArtifactExpiresAfter)" and
+   (.spec.stepTemplate.env[] | select(.name == "IMAGE_EXPIRES_AFTER") | .value) ==
+     "$(params.ociArtifactExpiresAfter)" and
+   $env.BTS_RECIPE_SOURCE == "$(params.btsRecipeSource)" and
+   all(.spec.steps[] | select(.name == "prepare-bts-recipe" or .name == "create-bts-release-data");
+       .when == [{input: "$(params.btsRecipeSource)", operator: "in", values: ["bundle"]}]) and
+   ([.spec.steps[].name] == [
+     "use-trusted-artifact", "prepare-bts-recipe", "create-bts-release-data", "request-bts-sign"
+   ]) and
+   ($env.BTS_SOURCE_DATA_ARTIFACT_FILE ==
+       (.spec.steps[] | select(.name == "create-bts-release-data") |
+        .params[] | select(.name == "sourceDataArtifact") | .value)) and
   $env.TA_TASK_GIT_URL == "$(params.taskGitUrl)" and
   $env.TA_TASK_GIT_REVISION == "$(params.taskGitRevision)" and
   $env.REQUEST_TIMEOUT == "$(params.requestTimeout)" and
@@ -383,6 +422,11 @@ yq -o=json "${PIPELINE}" | jq -e \
   ([$bts.params[] | select(.name == "signingRepo") | .value] == ["$(params.signingRepo)"]) and
   ([$bts.params[] | select(.name == "signingRevision") | .value] == ["$(params.signingRevision)"]) and
   ([$bts.params[] | select(.name == "pushType") | .value] == [$pushType]) and
+  ([$collect.params[] | select(.name == "keysToExtract") | .value | fromjson[] |
+     select(.resultIndex == 4)] ==
+    [{resultIndex: 4, key: ".signOptions.btsRecipeSource", default: "rpa"}]) and
+  ([$bts.params[] | select(.name == "btsRecipeSource") | .value] ==
+    ["$(tasks.collect-task-params.results.extractedValues[4])"]) and
   ([$bts.params[] | select(.name == "releasePlanAdmissionPath") | .value] ==
     ["$(tasks.collect-data.results.releasePlanAdmission)"]) and
   $bts.when == [{input: $pushType, operator: "notin", values: ["promote"]}] and

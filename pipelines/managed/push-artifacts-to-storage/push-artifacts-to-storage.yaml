@@ -23,7 +23,7 @@ spec:
   params:
     - name: release
       type: string
-      description: The namespaced name (namespace/name) of the Release custom resource initiating this pipeline execution
+      description: The namespaced name (namespace/name) of the Release that starts this pipeline
     - name: releasePlan
       type: string
       description: The namespaced name (namespace/name) of the releasePlan
@@ -175,7 +175,8 @@ spec:
               {"resultIndex": 0, "key": ".conforma.workerCount", "default": "5"},
               {"resultIndex": 1, "key": ".pushOptions.pushKeytab.secret"},
               {"resultIndex": 2, "key": ".pushOptions.pushPipelineImage"},
-              {"resultIndex": 3, "key": ".pushOptions.pushType", "default": "import"}
+              {"resultIndex": 3, "key": ".pushOptions.pushType", "default": "import"},
+              {"resultIndex": 4, "key": ".signOptions.btsRecipeSource", "default": "rpa"}
             ]
         - name: taskGitUrl
           value: "$(params.taskGitUrl)"
@@ -281,6 +282,8 @@ spec:
       params:
         - name: pushType
           value: "$(tasks.collect-task-params.results.extractedValues[3])"
+        - name: btsRecipeSource
+          value: "$(tasks.collect-task-params.results.extractedValues[4])"
         - name: releasePlanAdmissionPath
           value: "$(tasks.collect-data.results.releasePlanAdmission)"
         - name: dataPath

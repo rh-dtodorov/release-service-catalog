@@ -14,12 +14,17 @@ spec:
     an updated artifact from the signing worker before downstream import can run.
     The sign and sign-and-import test modes require the signing and routing
     configuration and bundle pin from the ReleasePlanAdmission. The latter mode
-    permits only a Brew-stage draft import.
+    permits only a Brew-stage draft import. The fwupd-efi test admission may
+    opt in to a recipe layer in the pinned build bundle instead of an inline recipe.
   params:
     - name: pushType
       type: string
       description: Release operation; sign and sign-and-import require a recipe, while import allows passthrough
       default: import
+    - name: btsRecipeSource
+      type: string
+      description: Recipe source selected by signOptions.btsRecipeSource (rpa or bundle)
+      default: rpa
     - name: snapshotPath
       type: string
       description: Relative path to the reduced snapshot spec in the input Trusted Artifact
@@ -118,6 +123,8 @@ spec:
     env:
       - name: DEBUG
         value: $(params.trustedArtifactsDebug)
+      - name: IMAGE_EXPIRES_AFTER
+        value: $(params.ociArtifactExpiresAfter)
   steps:
     - name: use-trusted-artifact
       computeResources:
@@ -142,8 +149,199 @@ spec:
           value: $(params.sourceDataArtifact)
         - name: orasOptions
           value: $(params.orasOptions)
+    - name: prepare-bts-recipe
+      when:
+        - input: $(params.btsRecipeSource)
+          operator: in
+          values: ["bundle"]
+      image: >-
+        quay.io/konflux-ci/release-service-utils@sha256:da48275d90ecd65e2aec9c71f74b86314ce6ceb81dc3045d5c7546c9548273e8
+      computeResources:
+        limits:
+          memory: 256Mi
+        requests:
+          memory: 128Mi
+          cpu: 50m
+      env:
+        - name: PUSH_TYPE
+          value: $(params.pushType)
+        - name: DATA_DIR
+          value: $(params.dataDir)
+        - name: DATA_PATH
+          value: $(params.dataPath)
+        - name: SNAPSHOT_PATH
+          value: $(params.snapshotPath)
+        - name: RPA_PATH
+          value: $(params.releasePlanAdmissionPath)
+        - name: RECIPE_WORK_DIR
+          value: /var/workdir/bts-release
+        - name: CA_FILE
+          value: $(params.caCertPath)
+      script: |
+        #!/usr/bin/env python3
+        import hashlib
+        import json
+        import os
+        from pathlib import Path
+        import re
+        import shutil
+        import subprocess
+        import tempfile
+
+        import yaml
+
+        COMPONENT = "bts-fwupd-efi"
+        REPOSITORY = f"quay.io/redhat-user-workloads/dtodorov-tenant/{COMPONENT}"
+        DIGEST = r"sha256:[a-f0-9]{64}"
+        MAX_RECIPE_BYTES = 64 * 1024
+        MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+
+        class UniqueLoader(yaml.SafeLoader):
+            def construct_mapping(self, node, deep=False):
+                mapping = super().construct_mapping(node, deep=deep)
+                if len(mapping) != len(node.value):
+                    raise ValueError("Duplicate YAML field in BTS recipe")
+                return mapping
+
+        def fetch(oras, args, path, digest, limit, size=None):
+            with path.open("wb") as stream:
+                subprocess.run([*oras, *args], stdout=stream, check=True, timeout=120)
+            with path.open("rb") as stream:
+                content = stream.read(limit + 1)
+            if len(content) > limit or (size is not None and len(content) != size):
+                raise ValueError("Invalid BTS bundle content size")
+            if f"sha256:{hashlib.sha256(content).hexdigest()}" != digest:
+                raise ValueError("BTS bundle content digest mismatch")
+            return content
+
+        def read_recipe(bundle):
+            with tempfile.TemporaryDirectory(prefix="bts-recipe-") as tmp:
+                tmp = Path(tmp)
+                auth = tmp / "auth.json"
+                with auth.open("wb") as stream:
+                    subprocess.run(["select-oci-auth", bundle], stdout=stream, check=True, timeout=30)
+
+                options = ["--registry-config", str(auth)]
+                if Path(os.environ["CA_FILE"]).is_file():
+                    options += ["--ca-file", os.environ["CA_FILE"]]
+                manifest = json.loads(fetch(
+                    ["oras", "manifest", "fetch", *options], [bundle],
+                    tmp / "manifest.json", bundle.split("@")[1], MAX_MANIFEST_BYTES,
+                ))
+                if manifest.get("schemaVersion") != 2 or manifest.get("artifactType") != "application/vnd.rpm.build.v0":
+                    raise ValueError("Expected an RPM build OCI manifest")
+                layers = [
+                    layer for layer in manifest["layers"]
+                    if layer.get("annotations", {}).get("org.opencontainers.image.title") == "bts-signing.yaml"
+                ]
+                if len(layers) != 1:
+                    raise ValueError("Expected exactly one bts-signing.yaml layer")
+                layer = layers[0]
+                digest, size = layer.get("digest"), layer.get("size")
+                if (
+                    layer.get("mediaType") != "text/plain"
+                    or any("unpack" in name for name in layer["annotations"])
+                    or not isinstance(digest, str) or not re.fullmatch(DIGEST, digest)
+                    or type(size) is not int or not 0 < size <= MAX_RECIPE_BYTES
+                ):
+                    raise ValueError("Invalid bts-signing.yaml layer descriptor")
+                content = fetch(
+                    ["oras", "blob", "fetch", *options], [f"{REPOSITORY}@{digest}", "--output", "-"],
+                    tmp / "recipe.yaml", digest, MAX_RECIPE_BYTES, size,
+                )
+            text = content.decode("utf-8")
+            for event in yaml.parse(text):
+                if getattr(event, "anchor", None) or getattr(event, "tag", None):
+                    raise ValueError("YAML anchors, aliases and tags are not supported in BTS recipes")
+            recipe = yaml.load(text, Loader=UniqueLoader)
+            steps = [
+                {
+                    "id": f"sign-fwupd-{efi}", "arch": arch, "method": "pesign",
+                    "path": f"./usr/libexec/fwupd/efi/fwupd{efi}.efi.signed",
+                    "key_alias": "redhatlkmsigntest",
+                }
+                for arch, efi in (("x86_64", "x64"), ("aarch64", "aa64"))
+            ]
+            for ordered in (steps, steps[::-1]):
+                if recipe == {"package": "fwupd-efi", "product_versions": ["rhel-10"], "signing_steps": ordered}:
+                    return recipe, digest
+            raise ValueError("BTS recipe must contain both approved fwupd-efi test signing steps")
+
+        def main():
+            original = Path(os.environ["DATA_DIR"]).resolve(strict=True)
+            paths = [Path(os.environ[name]) for name in ("DATA_PATH", "SNAPSHOT_PATH", "RPA_PATH")]
+            files = [(original / path).resolve(strict=True) for path in paths]
+            if any(path.is_absolute() or ".." in path.parts for path in paths) or any(
+                not file.is_relative_to(original) or file != original / path for path, file in zip(paths, files)
+            ):
+                raise ValueError("Invalid BTS release-data path")
+            data, snapshot, rpa = [json.loads(file.read_text(encoding="utf-8")) for file in files]
+            approved = rpa["spec"]["data"]
+            sign = approved["signOptions"]
+            push = approved["pushOptions"]
+            bundle = push.get("signAndImportBundle")
+            if not (
+                os.environ["PUSH_TYPE"] == push.get("pushType") == "sign-and-import"
+                and rpa["spec"]["origin"] == "dtodorov-tenant"
+                and rpa["spec"]["applications"] == ["bts-e2e-signing-test"]
+                and isinstance(bundle, str) and re.fullmatch(rf"{re.escape(REPOSITORY)}@{DIGEST}", bundle)
+                and sign.get("btsRecipeSource") == "bundle" and "bts" not in sign
+                and sign.get("allowedComponents") == [COMPONENT]
+                and data["signOptions"] == sign and data["pushOptions"] == push
+                and data["mapping"]["components"] == approved["mapping"]["components"] == [{"name": COMPONENT}]
+                and [(item["name"], item["containerImage"]) for item in snapshot["components"]] == [(COMPONENT, bundle)]
+                and push.get("koji_profile") == "brew-stage" and push.get("koji_import_draft") is True
+                and push.get("koji_tags") in (None, []) and push.get("components") in (None, [COMPONENT])
+            ):
+                raise ValueError("BTS bundle mode requires the scoped, digest-pinned Brew-stage draft admission")
+
+            recipe, digest = read_recipe(bundle)
+            data["signOptions"]["bts"] = {"manifests": {COMPONENT: [recipe]}}
+            dest = Path(os.environ["RECIPE_WORK_DIR"])
+            shutil.copytree(original, dest, symlinks=True)
+            (dest / paths[0]).write_text(json.dumps(data) + "\n", encoding="utf-8")
+            print(f"Prepared BTS recipe {digest} for {COMPONENT} from {bundle}")
+
+        if __name__ == "__main__":
+            try:
+                main()
+            except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError,
+                    yaml.YAMLError) as error:
+                raise SystemExit(f"BTS bundle recipe rejected: {error}") from None
+    - name: create-bts-release-data
+      when:
+        - input: $(params.btsRecipeSource)
+          operator: in
+          values: ["bundle"]
+      computeResources:
+        limits:
+          memory: 128Mi
+        requests:
+          memory: 128Mi
+          cpu: 50m
+      ref:
+        resolver: "git"
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/bts-release
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: sourceDataArtifact
+          value: /var/workdir/bts-source-data-artifact
+        - name: orasOptions
+          value: $(params.orasOptions)
+        - name: caCertPath
+          value: $(params.caCertPath)
     - name: request-bts-sign
-      image: quay.io/konflux-ci/release-service-utils@sha256:da48275d90ecd65e2aec9c71f74b86314ce6ceb81dc3045d5c7546c9548273e8
+      image: >-
+        quay.io/konflux-ci/release-service-utils@sha256:da48275d90ecd65e2aec9c71f74b86314ce6ceb81dc3045d5c7546c9548273e8
       computeResources:
         limits:
           memory: 512Mi
@@ -153,6 +351,10 @@ spec:
       env:
         - name: PUSH_TYPE
           value: $(params.pushType)
+        - name: BTS_RECIPE_SOURCE
+          value: $(params.btsRecipeSource)
+        - name: BTS_SOURCE_DATA_ARTIFACT_FILE
+          value: /var/workdir/bts-source-data-artifact
         - name: DATA_FILE
           value: $(params.dataDir)/$(params.dataPath)
         - name: SNAPSHOT_FILE
@@ -169,8 +371,6 @@ spec:
           value: $(params.sourceDataArtifact)
         - name: OCI_STORAGE
           value: $(params.ociStorage)
-        - name: IMAGE_EXPIRES_AFTER
-          value: $(params.ociArtifactExpiresAfter)
         - name: TA_TASK_GIT_URL
           value: $(params.taskGitUrl)
         - name: TA_TASK_GIT_REVISION
@@ -230,7 +430,30 @@ spec:
           elif (.manifests | type == "object" and length > 0) then "true"
           else error("signOptions.bts.manifests must be a non-empty object") end
         ' "${DATA_FILE}")
-        if [[ "${HAS_RECIPE}" == "false" ]]; then
+        RECIPE_SOURCE=$(jq -er '
+          .signOptions.btsRecipeSource |
+          if . == null or . == "rpa" then "rpa"
+          elif . == "bundle" then "bundle"
+          else error("Unsupported BTS recipe source") end
+        ' "${DATA_FILE}")
+        if [[ "${RECIPE_SOURCE}" != "${BTS_RECIPE_SOURCE}" ]]; then
+          printf 'BTS recipe source differs from the selected source\n' >&2
+          exit 1
+        fi
+        WORKER_ARTIFACT="${SOURCE_DATA_ARTIFACT}"
+        if [[ "${RECIPE_SOURCE}" == "bundle" ]]; then
+          if [[ "${PUSH_TYPE}" != "sign-and-import" || "${HAS_RECIPE}" != "false" ||
+              ! -s "${BTS_SOURCE_DATA_ARTIFACT_FILE}" ]]; then
+            printf 'BTS bundle mode requires an enriched artifact and no inline recipe\n' >&2
+            exit 1
+          fi
+          WORKER_ARTIFACT=$(<"${BTS_SOURCE_DATA_ARTIFACT_FILE}")
+          if [[ ! "${WORKER_ARTIFACT}" =~ ^oci:[^[:space:]@]+@sha256:[a-f0-9]{64}$ ||
+              "${WORKER_ARTIFACT}" == "${SOURCE_DATA_ARTIFACT}" ]]; then
+            printf 'Invalid enriched BTS release-data artifact\n' >&2
+            exit 1
+          fi
+        elif [[ "${HAS_RECIPE}" == "false" ]]; then
           if [[ -n "${BUNDLE_FIELD}" ]]; then
             printf 'BTS test mode %s requires a BTS recipe\n' "${PUSH_TYPE}" >&2
             exit 1
@@ -338,7 +561,7 @@ spec:
         printf 'BTS timeouts: request=%ss pipeline=%s tasks=%s\n' \
           "${REQUEST_TIMEOUT}" "${PIPELINE_TIMEOUT}" "${TASK_TIMEOUT}"
         internal-request --pipeline bts-sign \
-          -p "source_data_artifact=${SOURCE_DATA_ARTIFACT}" \
+          -p "source_data_artifact=${WORKER_ARTIFACT}" \
           -p "snapshot_path=${SNAPSHOT_PATH}" \
           -p "data_path=${DATA_PATH}" \
           -p "allowed_components=${ALLOWED_COMPONENTS}" \
@@ -380,7 +603,7 @@ spec:
           if type == "string" and length > 0 then .
           else error("BTS InternalRequest did not return sourceDataArtifact") end
         ' <<< "${REQUEST}")
-        if [[ "${OUTPUT_ARTIFACT}" == "${SOURCE_DATA_ARTIFACT}" ]]; then
+        if [[ "${OUTPUT_ARTIFACT}" == "${SOURCE_DATA_ARTIFACT}" || "${OUTPUT_ARTIFACT}" == "${WORKER_ARTIFACT}" ]]; then
           printf 'BTS signing returned the input artifact for a configured recipe\n' >&2
           exit 1
         fi
