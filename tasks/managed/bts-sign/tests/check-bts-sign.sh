@@ -4,6 +4,16 @@ set -euo pipefail
 REPO_ROOT=$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 TASK="${REPO_ROOT}/tasks/managed/bts-sign/bts-sign.yaml"
 PIPELINE="${REPO_ROOT}/pipelines/managed/push-artifacts-to-storage/push-artifacts-to-storage.yaml"
+
+# The Tekton admission webhook rejects Tasks that reference undeclared parameters.
+yq -o=json '.' "${TASK}" | jq -e '
+  .spec as $spec
+  | [$spec.params[].name] as $declared
+  | [$spec | .. | strings | scan("\\$\\(params\\.([A-Za-z0-9_-]+)\\)") | .[0]] as $references
+  | ($references - $declared | unique) as $missing
+  | if $missing == [] then true else error("Undeclared Task params: \($missing | join(", "))") end
+' >/dev/null
+
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bts-sign-check.XXXXXX")
 trap 'rm -rf "${WORK_DIR}"' EXIT
 export WORK_DIR

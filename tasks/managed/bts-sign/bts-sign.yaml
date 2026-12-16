@@ -97,6 +97,10 @@ spec:
       type: string
       description: CA bundle entry in the trusted CA ConfigMap
       default: ca-bundle.crt
+    - name: caCertPath
+      type: string
+      description: Path to the mounted CA bundle for registry TLS verification
+      default: /mnt/trusted-ca/ca-bundle.crt
   results:
     - name: sourceDataArtifact
       type: string

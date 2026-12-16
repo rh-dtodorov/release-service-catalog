@@ -36,3 +36,4 @@ opt in to a recipe layer in the pinned build bundle instead of an inline recipe.
 | orasOptions              | Additional options for extracting the input Trusted Artifact                                    | Yes      | ""                                                |
 | caTrustConfigMapName     | ConfigMap containing the trusted CA bundle                                                      | Yes      | trusted-ca                                        |
 | caTrustConfigMapKey      | CA bundle entry in the trusted CA ConfigMap                                                     | Yes      | ca-bundle.crt                                     |
+| caCertPath               | Path to the mounted CA bundle for registry TLS verification                                     | Yes      | /mnt/trusted-ca/ca-bundle.crt                     |
