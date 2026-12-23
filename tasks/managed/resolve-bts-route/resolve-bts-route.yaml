@@ -1,0 +1,104 @@
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: resolve-bts-route
+  annotations:
+    tekton.dev/tags: release
+spec:
+  description: >-
+    Classify a release using a managed BTS policy and a Trusted Artifact
+    produced by the managed verifier. This Task does not verify attestations.
+    Do not connect verifiedFactsArtifact to Release-supplied data.
+  params:
+    - name: operation
+      type: string
+      description: Validated import or promote operation from the managed pipeline
+    - name: verifiedFactsArtifact
+      type: string
+      description: Trusted Artifact containing verified-bts-facts.json from the managed verifier
+    - name: policyConfigMap
+      type: string
+      description: Managed ConfigMap populated from the versioned BTS package policy
+    - name: routingImage
+      type: string
+      description: Digest-pinned release-service-utils image containing the BTS route resolver
+    - name: taskGitUrl
+      type: string
+      description: Catalog repository URL for the Trusted Artifact StepAction
+    - name: taskGitRevision
+      type: string
+      description: Catalog revision for the Trusted Artifact StepAction
+  results:
+    - name: route
+      type: string
+      description: plain-import, bts-import, or promote
+    - name: btsRequired
+      type: string
+      description: Whether the selected package requires BTS, as true or false
+    - name: signingProfile
+      type: string
+      description: Approved signing profile for BTS import, empty otherwise
+  volumes:
+    - name: workdir
+      emptyDir: {}
+    - name: bts-policy
+      configMap:
+        name: $(params.policyConfigMap)
+        items:
+          - key: bts_packages.yaml
+            path: bts_packages.yaml
+  stepTemplate:
+    securityContext:
+      runAsUser: 1001
+    volumeMounts:
+      - name: workdir
+        mountPath: /var/workdir
+  steps:
+    - name: use-trusted-artifact
+      computeResources:
+        requests:
+          cpu: 30m
+          memory: 64Mi
+        limits:
+          memory: 64Mi
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/verified
+        - name: sourceDataArtifact
+          value: $(params.verifiedFactsArtifact)
+    - name: resolve-bts-route
+      image: $(params.routingImage)
+      computeResources:
+        requests:
+          cpu: 30m
+          memory: 64Mi
+        limits:
+          memory: 64Mi
+      volumeMounts:
+        - name: bts-policy
+          mountPath: /etc/bts
+          readOnly: true
+      env:
+        - name: RELEASE_OPERATION
+          value: $(params.operation)
+        - name: VERIFIED_FACTS_PATH
+          value: /var/workdir/verified/verified-bts-facts.json
+        - name: BTS_POLICY_PATH
+          value: /etc/bts/bts_packages.yaml
+        - name: RESULT_ROUTE
+          value: $(results.route.path)
+        - name: RESULT_BTS_REQUIRED
+          value: $(results.btsRequired.path)
+        - name: RESULT_SIGNING_PROFILE
+          value: $(results.signingProfile.path)
+      command: ["python3", "-m", "release_service_utils.tasks.managed.resolve_bts_route.resolve_bts_route"]

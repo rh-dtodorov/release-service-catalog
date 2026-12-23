@@ -1,0 +1,169 @@
+---
+# Local graph test. All external actions are stubs, including the source of
+# the managed route result. Never use this Pipeline for a Release.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: bts-import-routing-test
+spec:
+  params:
+    - name: route
+      type: string
+    - name: signingExit
+      type: string
+      default: "0"
+    - name: signerOutput
+      type: string
+      default: signed
+  tasks:
+    - name: reduce-snapshot
+      taskSpec:
+        results:
+          - name: sourceDataArtifact
+        steps:
+          - name: reduce
+            image: busybox:1.37
+            script: |
+              #!/bin/sh
+              set -eu
+              printf '%s' original > "$(results.sourceDataArtifact.path)"
+    - name: resolve-bts-route
+      params:
+        - name: route
+          value: $(params.route)
+      taskSpec:
+        params:
+          - name: route
+            type: string
+        results:
+          - name: route
+        steps:
+          - name: route
+            image: busybox:1.37
+            env:
+              - name: ROUTE
+                value: $(params.route)
+            script: |
+              #!/bin/sh
+              set -eu
+              case "$ROUTE" in
+                plain-import|bts-import|promote) ;;
+                *) exit 1 ;;
+              esac
+              printf '%s' "$ROUTE" > "$(results.route.path)"
+    - name: bts-sign
+      when:
+        - input: $(tasks.resolve-bts-route.results.route)
+          operator: in
+          values: [bts-import]
+      params:
+        - name: sourceDataArtifact
+          value: $(tasks.reduce-snapshot.results.sourceDataArtifact)
+        - name: signingExit
+          value: $(params.signingExit)
+        - name: signerOutput
+          value: $(params.signerOutput)
+      taskSpec:
+        params:
+          - name: sourceDataArtifact
+            type: string
+          - name: signingExit
+            type: string
+          - name: signerOutput
+            type: string
+        results:
+          - name: sourceDataArtifact
+        steps:
+          - name: sign
+            image: busybox:1.37
+            env:
+              - name: SOURCE
+                value: $(params.sourceDataArtifact)
+              - name: SIGNING_EXIT
+                value: $(params.signingExit)
+              - name: SIGNER_OUTPUT
+                value: $(params.signerOutput)
+            script: |
+              #!/bin/sh
+              set -eu
+              test "$SOURCE" = original
+              if [ "$SIGNING_EXIT" -ne 0 ]; then
+                exit "$SIGNING_EXIT"
+              fi
+              printf '%s' "$SIGNER_OUTPUT" > "$(results.sourceDataArtifact.path)"
+    - name: verify-bts-output
+      when:
+        - input: $(tasks.resolve-bts-route.results.route)
+          operator: in
+          values: [bts-import]
+      params:
+        - name: sourceDataArtifact
+          value: $(tasks.bts-sign.results.sourceDataArtifact)
+      taskSpec:
+        params:
+          - name: sourceDataArtifact
+            type: string
+        results:
+          - name: sourceDataArtifact
+        steps:
+          - name: verify
+            image: busybox:1.37
+            env:
+              - name: SOURCE
+                value: $(params.sourceDataArtifact)
+            script: |
+              #!/bin/sh
+              set -eu
+              test "$SOURCE" = signed
+              printf '%s' "$SOURCE" > "$(results.sourceDataArtifact.path)"
+    - name: import-original
+      when:
+        - input: $(tasks.resolve-bts-route.results.route)
+          operator: in
+          values: [plain-import]
+      taskRef:
+        name: bts-import-routing-test-importer
+      params:
+        - name: sourceDataArtifact
+          value: $(tasks.reduce-snapshot.results.sourceDataArtifact)
+    - name: import-signed
+      when:
+        - input: $(tasks.resolve-bts-route.results.route)
+          operator: in
+          values: [bts-import]
+      taskRef:
+        name: bts-import-routing-test-importer
+      params:
+        - name: sourceDataArtifact
+          value: $(tasks.verify-bts-output.results.sourceDataArtifact)
+    - name: promote
+      when:
+        - input: $(tasks.resolve-bts-route.results.route)
+          operator: in
+          values: [promote]
+      taskSpec:
+        steps:
+          - name: promote
+            image: busybox:1.37
+            command: ["true"]
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: bts-import-routing-test-importer
+spec:
+  params:
+    - name: sourceDataArtifact
+      type: string
+  results:
+    - name: consumed
+  steps:
+    - name: consume
+      image: busybox:1.37
+      env:
+        - name: SOURCE
+          value: $(params.sourceDataArtifact)
+      script: |
+        #!/bin/sh
+        set -eu
+        printf '%s' "$SOURCE" > "$(results.consumed.path)"

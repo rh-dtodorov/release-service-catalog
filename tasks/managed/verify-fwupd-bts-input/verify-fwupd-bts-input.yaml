@@ -1,0 +1,137 @@
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: verify-fwupd-bts-input
+  annotations:
+    tekton.dev/tags: release
+spec:
+  description: >-
+    Verify the approved fwupd-efi build's Chains provenance with the managed
+    public key. Bind the bundled deferral record to the attested upload result
+    before publishing input for the BTS route Task.
+  params:
+    - name: selectedBuildArtifact
+      type: string
+      description: Managed selection artifact containing selected-build.json and selected-bundle.txt
+    - name: chainsConfigMap
+      type: string
+      description: Managed ConfigMap providing chains.pub
+    - name: buildRepository
+      type: string
+      description: Approved RPM build pipeline repository
+    - name: buildRevision
+      type: string
+      description: Approved immutable RPM build pipeline revision
+    - name: builderIdentity
+      type: string
+      description: Approved SLSA Chains builder identity
+    - name: buildEnvironmentImage
+      type: string
+      description: Approved digest-pinned RPM build environment image
+    - name: verificationImage
+      type: string
+      description: Digest-pinned release-service-utils image containing the verifier
+    - name: ociStorage
+      type: string
+      description: Managed Trusted Artifact repository
+    - name: taskGitUrl
+      type: string
+      description: Catalog repository URL for Trusted Artifact StepActions
+    - name: taskGitRevision
+      type: string
+      description: Catalog revision for Trusted Artifact StepActions
+  results:
+    - name: verifiedFactsArtifact
+      type: string
+      description: Trusted Artifact containing verified-bts-facts.json
+  volumes:
+    - name: workdir
+      emptyDir: {}
+    - name: chains
+      configMap:
+        name: $(params.chainsConfigMap)
+        items:
+          - key: chains.pub
+            path: chains.pub
+  stepTemplate:
+    securityContext:
+      runAsUser: 1001
+    volumeMounts:
+      - name: workdir
+        mountPath: /var/workdir
+  steps:
+    - name: use-trusted-artifact
+      computeResources:
+        requests:
+          cpu: 30m
+          memory: 64Mi
+        limits:
+          memory: 64Mi
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/selected
+        - name: sourceDataArtifact
+          value: $(params.selectedBuildArtifact)
+    - name: verify-fwupd-bts-input
+      image: $(params.verificationImage)
+      computeResources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          memory: 256Mi
+      volumeMounts:
+        - name: chains
+          mountPath: /etc/chains
+          readOnly: true
+      env:
+        - name: SELECTED_BUILD_PATH
+          value: /var/workdir/selected/selected-build.json
+        - name: SELECTED_BUNDLE_PATH
+          value: /var/workdir/selected/selected-bundle.txt
+        - name: CHAINS_PUBLIC_KEY
+          value: /etc/chains/chains.pub
+        - name: TRUSTED_BUILD_REPOSITORY
+          value: $(params.buildRepository)
+        - name: TRUSTED_BUILD_REVISION
+          value: $(params.buildRevision)
+        - name: TRUSTED_CHAINS_BUILDER
+          value: $(params.builderIdentity)
+        - name: TRUSTED_BUILD_ENVIRONMENT_IMAGE
+          value: $(params.buildEnvironmentImage)
+        - name: VERIFIED_FACTS_PATH
+          value: /var/workdir/verified/verified-bts-facts.json
+      command: ["python3", "-m", "release_service_utils.tasks.managed.resolve_bts_route.authenticate_fwupd_build"]
+    - name: create-trusted-artifact
+      computeResources:
+        requests:
+          cpu: 30m
+          memory: 64Mi
+        limits:
+          memory: 64Mi
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.taskGitUrl)
+          - name: revision
+            value: $(params.taskGitRevision)
+          - name: pathInRepo
+            value: stepactions/create-trusted-artifact/create-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: /var/workdir/verified
+        - name: ociStorage
+          value: $(params.ociStorage)
+        - name: sourceDataArtifact
+          value: $(results.verifiedFactsArtifact.path)
